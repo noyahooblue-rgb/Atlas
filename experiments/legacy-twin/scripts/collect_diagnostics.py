@@ -82,7 +82,7 @@ def collect_bundle(log_path, out_dir, ports_csv, classpath_str, counts_json_path
     os.makedirs(out_dir, exist_ok=True)
     log_text = ""
     if log_path and os.path.isfile(log_path):
-        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        with open(log_path, "r", encoding="utf-8-sig", errors="replace") as fh:
             log_text = fh.read()
 
     fault_category, first_stack = extract_first_exception(log_text)
@@ -94,7 +94,7 @@ def collect_bundle(log_path, out_dir, ports_csv, classpath_str, counts_json_path
     }
     stub_counts = {}
     if counts_json_path and os.path.isfile(counts_json_path):
-        with open(counts_json_path, "r", encoding="utf-8") as fh:
+        with open(counts_json_path, "r", encoding="utf-8-sig") as fh:
             stub_counts = json.load(fh)
 
     bundle = {
@@ -131,6 +131,10 @@ def collect_bundle(log_path, out_dir, ports_csv, classpath_str, counts_json_path
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(description="启动前安全检查与脱敏诊断包采集")
     p.add_argument("--check-config", default=None, help="校验 demo-twin.properties 安全性")
     p.add_argument("--collect", action="store_true", help="采集脱敏诊断包")

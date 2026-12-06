@@ -54,7 +54,7 @@ jobs:
         working-directory: experiments/legacy-twin
         run: |
           export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
-          mvn -B -V test-compile
+          mvn -B -V install -DskipTests
           mvn -B -pl demo-common test
 
       - name: Verify E2E MUST FAIL when stubs are not running (anti-fake-pass)
@@ -169,6 +169,8 @@ jobs:
 
       - name: Run start-twin.ps1 (Windows PowerShell 5.1) full flow & diagnostic collection
         shell: powershell
+        env:
+          PYTHONUTF8: "1"
         working-directory: experiments/legacy-twin
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-twin.ps1 -Online
