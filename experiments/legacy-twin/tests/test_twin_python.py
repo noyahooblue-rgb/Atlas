@@ -1,8 +1,11 @@
 """LOOP-B 仿真老系统 Python 侧全量自动化自测：
 - 7 通道 × 3 剧本（normal / timeout / error）实测连通与切换
+- 管理接口仅接受 application/json POST（缺 Content-Type 返回 415）
 - 6 类启动故障开关全部产出精准分类的脱敏诊断包（6/6），且诊断包无敏感项
-- 启动前安全门禁拦截非 LOOPBACK 地址、未关定时任务、未关服务注册
-- JSON Schema 消费方契约：录制报文通过，改坏任意下游字段立即变红
+- Windows UTF-16LE BOM / UTF-8 BOM 日志自动解码 + Maven "Errors: 0" 不误报异常
+- counts_unavailable 告警标记保留
+- 启动前安全门禁 fail-closed（拦截 "true "/1/yes/on、冒号/空格分隔符、.url/.address/.endpoint/.hostname/.server 及 @ 绕过）
+- JSON Schema 消费方契约：无参默认校验 22 场景基线通过，改坏任意下游字段立即变红
 - 防误提交检查：干净仓库通过，注入安全绕过补丁立即拦截
 - Linux 一键脚本 start-twin.sh DRY_RUN 实跑验证
 """
@@ -34,6 +37,7 @@ class LegacyTwinPythonTests(unittest.TestCase):
         # 使用端口 0 由系统分配本机空闲端口，避免并行冲突
         self.ctrl = stubs.StubController(
             ports={ch: 0 for ch in stubs.CHANNELS},
+            admin_port=0,
             timeout_delay=0.15,
         )
         self.ports = self.ctrl.start_all()
@@ -44,7 +48,7 @@ class LegacyTwinPythonTests(unittest.TestCase):
     def _call_core_tcp(self, scenario="SC-01"):
         body = json.dumps({"scenario": scenario, "note": "中文GBK"}, ensure_ascii=False).encode("gbk")
         frame = ("%05d" % len(body)).encode("ascii") + body
-        with socket.create_connection(("localhost", self.ports["core_tcp"]), timeout=2.0) as s:
+        with socket.create_connection(("127.0.0.1", self.ports["core_tcp"]), timeout=2.0) as s:
             s.sendall(frame)
             head = s.recv(5)
             n = int(head.decode("ascii").strip())
@@ -53,7 +57,7 @@ class LegacyTwinPythonTests(unittest.TestCase):
 
     def _call_http(self, channel, path, payload):
         req = urllib.request.Request(
-            "http://localhost:%d%s" % (self.ports[channel], path),
+            "http://127.0.0.1:%d%s" % (self.ports[channel], path),
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -62,7 +66,7 @@ class LegacyTwinPythonTests(unittest.TestCase):
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
     def _call_smtp(self):
-        with socket.create_connection(("localhost", self.ports["smtp"]), timeout=2.0) as s:
+        with socket.create_connection(("127.0.0.1", self.ports["smtp"]), timeout=2.0) as s:
             s.recv(256)
             s.sendall(b"HELO LOOPBACK\r\n")
             s.recv(256)
@@ -74,12 +78,12 @@ class LegacyTwinPythonTests(unittest.TestCase):
             return resp
 
     def _call_mq(self):
-        with socket.create_connection(("localhost", self.ports["mq"]), timeout=2.0) as s:
+        with socket.create_connection(("127.0.0.1", self.ports["mq"]), timeout=2.0) as s:
             s.sendall(b"PUB demo.topic hello\n")
             return s.recv(256).decode("utf-8").strip()
 
     def _call_raw_tcp(self):
-        with socket.create_connection(("localhost", self.ports["raw_tcp"]), timeout=2.0) as s:
+        with socket.create_connection(("127.0.0.1", self.ports["raw_tcp"]), timeout=2.0) as s:
             return s.recv(16)
 
     def test_all_7_channels_normal_timeout_error_modes(self):
@@ -149,6 +153,17 @@ class LegacyTwinPythonTests(unittest.TestCase):
         for ch in stubs.CHANNELS:
             self.assertGreaterEqual(counts[ch], 3)
 
+    def test_admin_post_requires_application_json(self):
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/admin/reset" % self.ctrl.admin_port,
+            data=b"{}",
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=2.0)
+        self.assertEqual(cm.exception.code, 415)
+
     def test_6_fault_categories_diagnostic_bundle_and_sanitization(self):
         categories = [
             "BYPASS_VALIDATION", "CRYPTO", "CONFIG", "LOGGING", "DEP_BUILD", "LOMBOK_ENV"
@@ -172,19 +187,69 @@ class LegacyTwinPythonTests(unittest.TestCase):
                 self.assertNotIn("/home/alice", raw)
                 self.assertIn("<HOME>", raw)
 
-    def test_prestart_guard_blocks_unsafe_config(self):
+    def test_utf16le_bom_and_maven_errors_zero_not_misclassified(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Normal Maven output with "Errors: 0" must NOT trigger exception capture
+            ok_log = os.path.join(td, "mvn-ok.log")
+            with open(ok_log, "wb") as fh:
+                content = (
+                    "[INFO] Running com.demo.legacytwin.e2e.DemoTwinE2eTest\n"
+                    "[INFO] Tests run: 24, Failures: 0, Errors: 0, Skipped: 0\n"
+                    "[INFO] BUILD SUCCESS\n"
+                )
+                fh.write(content.encode("utf-16"))  # writes UTF-16LE with BOM
+            out_ok = os.path.join(td, "diag_ok")
+            b_ok = diag.collect_bundle(ok_log, out_ok, "18080", "", None, 0)
+            self.assertEqual(b_ok["status"], "STARTED")
+            self.assertEqual(b_ok["fault_category"], "NONE")
+            self.assertEqual(b_ok["first_exception_stack"], [])
+
+            # 2. UTF-16LE BOM log with real fault must be decoded & classified accurately
+            fail_log = os.path.join(td, "mvn-fail.log")
+            with open(fail_log, "wb") as fh:
+                content = (
+                    "Exception in thread \"main\" java.lang.IllegalStateException: "
+                    "[FAULT_CAT:CRYPTO] 加解密模块初始化失败\n"
+                    "\tat com.demo.legacytwin.common.StartupFaultSwitches.checkAll(StartupFaultSwitches.java:26)\n"
+                )
+                fh.write(content.encode("utf-16"))
+            out_fail = os.path.join(td, "diag_fail")
+            counts_path = os.path.join(td, "counts.json")
+            with open(counts_path, "w", encoding="utf-8") as fh:
+                json.dump({"counts_unavailable": True, "error": "fetch_failed"}, fh)
+            b_fail = diag.collect_bundle(fail_log, out_fail, "18080", "", counts_path, 1)
+            self.assertEqual(b_fail["status"], "FAILED")
+            self.assertEqual(b_fail["fault_category"], "CRYPTO")
+            self.assertTrue(b_fail["counts_unavailable"])
+            self.assertGreaterEqual(len(b_fail["first_exception_stack"]), 1)
+
+    def test_prestart_guard_fail_closed_and_properties_separators(self):
         default_cfg = os.path.join(ROOT, "demo-app/src/main/resources/demo-twin.properties")
         self.assertEqual(diag.check_config_guard(default_cfg), [])
+
         with tempfile.TemporaryDirectory() as td:
+            # 冒号/空格分隔符 + 非 false 布尔变体 + 多种 host-like 键
             bad = os.path.join(td, "bad.properties")
             with open(bad, "w", encoding="utf-8") as fh:
                 fh.write(
-                    "twin.channel.core_tcp.host=shared-db.corp\n"
-                    "twin.scheduler.enabled=true\n"
-                    "twin.discovery.register=true\n"
+                    "twin.channel.core_tcp.host: shared-db.invalid\n"
+                    "twin.channel.http_a.url http://remote.invalid:8080/api\n"
+                    "twin.channel.http_b.address=10.20.30.40\n"
+                    "twin.channel.smtp.hostname=mail.remote.invalid\n"
+                    "twin.channel.declarative.endpoint=http://localhost@evil.invalid:9000\n"
+                    "twin.channel.mq.server=mq.remote.invalid:9092\n"
+                    "twin.scheduler.enabled=true \n"
+                    "twin.discovery.register: yes\n"
                 )
-            errs = diag.check_config_guard(bad)
-            self.assertEqual(len(errs), 3)
+            errs = diag.check_config_guard_python(bad)
+            self.assertEqual(len(errs), 8)
+
+            # "1" / "on" 同样必须拒绝
+            for bad_bool in ("1", "on", "yes", "true ", ""):
+                p = os.path.join(td, "bool_%s.properties" % (bad_bool.strip() or "empty"))
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("twin.scheduler.enabled=%s\ntwin.discovery.register=false\n" % bad_bool)
+                self.assertGreater(len(diag.check_config_guard_python(p)), 0, "Expected fail-closed for %r" % bad_bool)
 
     def test_consumer_contract_pass_and_downstream_change_turns_red(self):
         recorded = self._call_core_tcp("SC-01")
@@ -197,6 +262,16 @@ class LegacyTwinPythonTests(unittest.TestCase):
         broken["result_code"] = "0000"
         errs = cv.validate_against_schema(broken, schema)
         self.assertGreater(len(errs), 0)
+
+        # 无参运行 contract_verify.py（手册第 5 步原样命令）必须退出 0
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "contracts", "contract_verify.py")],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("CONTRACT_PASS", proc.stdout)
 
     def test_anti_commit_bypass_patch_detection(self):
         # 干净仓库零命中

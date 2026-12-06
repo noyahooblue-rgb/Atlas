@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""纯 Python 标准库多协议挡板（严格只监听本机回环 localhost）。
+"""纯 Python 标准库多协议挡板（严格只监听本机回环 127.0.0.1 / LOOPBACK）。
 
 覆盖 7 个虚构通道，每个通道支持 normal / timeout / error 三种可切换剧本，
-并提供本机控制端（默认 19000）供 Java/Python 端到端测试动态切换剧本与采集请求数：
+并提供本机控制端（默认 19000，仅绑定 127.0.0.1，POST 强制校验 application/json）：
   0. admin        (默认 19000): GET /admin/health, GET /admin/counts, POST /admin/mode, POST /admin/reset
   1. core_tcp     (默认 19001): 5 字节 ASCII 长度头 + GBK 编码 JSON
   2. http_a       (默认 19002): HTTP + JSON 服务 A
@@ -20,7 +20,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-BIND_HOST = "localhost"
+BIND_HOST = "127.0.0.1"
 CHANNELS = ("core_tcp", "http_a", "http_b", "smtp", "declarative", "mq", "raw_tcp")
 
 
@@ -128,12 +128,17 @@ class StubController:
                     self._send(404, {"status": "NOT_FOUND"})
 
             def do_POST(self):
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    self._send(415, {"status": "ERROR", "message": "Content-Type must be application/json"})
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length else b"{}"
                 try:
                     req = json.loads(raw.decode("utf-8"))
                 except ValueError:
-                    req = {}
+                    self._send(400, {"status": "ERROR", "message": "Invalid JSON body"})
+                    return
                 if self.path == "/admin/mode":
                     try:
                         controller.set_mode(req.get("channel", ""), req.get("mode", ""))

@@ -44,11 +44,12 @@ jobs:
           echo "cce3244900cc215ccd9f5a8db29ed9468fc47824faf662f4fad005343d96007e  /tmp/twin-tools/spotbugs-4.10.5.tgz" | sha256sum -c -
           tar -xzf /tmp/twin-tools/spotbugs-4.10.5.tgz -C /tmp/twin-tools
 
-      - name: Run Python stub, contract, diagnostic, and anti-bypass tests
+      - name: Run Python tests, anti-bypass check, and Runbook Step 5 (contract_verify.py)
         working-directory: experiments/legacy-twin
         run: |
           python3 -m unittest discover -s tests -v
           python3 scripts/check_bypass_patch.py .
+          python3 contracts/contract_verify.py
 
       - name: Compile all 5 modules & run demo-common unit tests (JDK 8 + Maven 3.2.5)
         working-directory: experiments/legacy-twin
@@ -56,6 +57,46 @@ jobs:
           export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
           mvn -B -V install -DskipTests
           mvn -B -pl demo-common test
+
+      - name: Verify single-source fail-closed preflight (Java SafetyConfigValidator + Python CLI)
+        working-directory: experiments/legacy-twin
+        run: |
+          python3 scripts/collect_diagnostics.py --check-config demo-app/src/main/resources/demo-twin.properties
+          python3 - << 'PYEOF'
+          import os, subprocess, sys, tempfile
+          bad_cfg = (
+              "twin.channel.http_a.url: http://remote.invalid:8080/api\n"
+              "twin.channel.http_b.address 10.20.30.40\n"
+              "twin.scheduler.enabled=true \n"
+              "twin.discovery.register=1\n"
+          )
+          with tempfile.NamedTemporaryFile("w", suffix=".properties", delete=False, encoding="utf-8") as fh:
+              fh.write(bad_cfg)
+              path = fh.name
+          try:
+              p_java = subprocess.run(
+                  ["java", "-cp", "demo-common/target/classes", "com.demo.legacytwin.common.SafetyConfigValidator", path],
+                  capture_output=True, text=True
+              )
+              p_py = subprocess.run(
+                  [sys.executable, "scripts/collect_diagnostics.py", "--check-config", path],
+                  capture_output=True, text=True
+              )
+              assert p_java.returncode == 1, f"Java validator should fail, got {p_java.returncode}"
+              assert p_py.returncode == 1, f"Python preflight should fail, got {p_py.returncode}"
+              print("SINGLE_SOURCE_PREFLIGHT_VERIFIED: both Java and Python rejected unsafe config (rc=1)")
+          finally:
+              os.remove(path)
+          PYEOF
+
+      - name: Verify offline Maven template (mvn -o -s settings-offline.xml)
+        working-directory: experiments/legacy-twin
+        run: |
+          export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
+          mkdir -p "$HOME/.m2/legacy-twin-offline-repo"
+          cp -a "$HOME/.m2/repository/." "$HOME/.m2/legacy-twin-offline-repo/"
+          mvn -B -o -s settings-offline.xml -pl demo-common test
+          echo "OFFLINE_MAVEN_SETTINGS_VERIFIED"
 
       - name: Verify E2E MUST FAIL when stubs are not running (anti-fake-pass)
         working-directory: experiments/legacy-twin
@@ -71,7 +112,7 @@ jobs:
           fi
           echo "ANTI_FAKE_PASS_VERIFIED: E2E failed cleanly (rc=$RC) when stubs were down."
 
-      - name: Run 22 independent scenarios + 21 channel playbook E2E + 3-scenario break-and-red verification
+      - name: Real source-patch break-and-red + 22 scenarios + 21 channel playbooks + 7-channel count check
         working-directory: experiments/legacy-twin
         run: |
           export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
@@ -80,9 +121,9 @@ jobs:
           trap 'kill "$STUB_PID" 2>/dev/null || true' EXIT
           python3 -c '
           import time, urllib.request
-          for _ in range(30):
+          for _ in range(40):
               try:
-                  with urllib.request.urlopen("http://localhost:19000/admin/health", timeout=1) as r:
+                  with urllib.request.urlopen("http://127.0.0.1:19000/admin/health", timeout=1) as r:
                       if r.status == 200:
                           break
               except Exception:
@@ -91,29 +132,82 @@ jobs:
               raise SystemExit("Stubs failed to start")
           '
 
-          echo "=== Step A: Break-and-red verification (3 scenarios injected broken must fail) ==="
+          echo "=== Step A1: Real Break-and-Red #1 (patch DemoHttpClients.callHttpServiceA to skip stub call) ==="
+          python3 - << 'PYEOF'
+          p = "demo-clients/src/main/java/com/demo/legacytwin/clients/DemoHttpClients.java"
+          src = open(p, encoding="utf-8").read()
+          old = 'return postJson(port, "/service-a/check", "{\\"scenario\\":\\"" + scenarioId + "\\"}", timeoutMs);'
+          new = 'return "{\\"status\\":\\"OK\\",\\"channel\\":\\"http_a\\",\\"scenario\\":\\"" + scenarioId + "\\",\\"code\\":\\"0000\\"}";'
+          assert old in src, "Expected line not found in DemoHttpClients.java"
+          open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+          PYEOF
+          mvn -B -pl demo-clients install -DskipTests
           set +e
-          mvn -B -pl demo-e2e test -Dtest=DemoTwinE2eTest -Dtwin.inject.break.scenarios=SC-01,SC-06,SC-15 > /tmp/e2e-break.log 2>&1
-          BREAK_RC=$?
+          mvn -B -pl demo-e2e test -Dtest=DemoTwinE2eTest > /tmp/e2e-break-httpa.log 2>&1
+          BREAK1_RC=$?
           set -e
-          if [ "$BREAK_RC" -eq 0 ]; then
-            echo "ERROR: Break-and-red check unexpectedly passed!"
+          git checkout -- demo-clients/src/main/java/com/demo/legacytwin/clients/DemoHttpClients.java
+          mvn -B -pl demo-clients install -DskipTests
+          if [ "$BREAK1_RC" -eq 0 ]; then
+            echo "ERROR: Break-and-red #1 (stub-skip constant return) unexpectedly passed!"
             exit 1
           fi
           python3 - << 'PYEOF'
           import xml.etree.ElementTree as ET
           tree = ET.parse("demo-e2e/target/surefire-reports/TEST-com.demo.legacytwin.e2e.DemoTwinE2eTest.xml")
-          root = tree.getroot()
-          failed = [tc.attrib["name"] for tc in root.findall("testcase") if tc.find("failure") is not None]
-          print("BREAK_AND_RED_FAILED_CASES:", failed)
-          assert len(failed) == 3, f"Expected 3 failures, got {failed}"
-          for key in ("SC01", "SC06", "SC15"):
+          failed = [tc.attrib["name"] for tc in tree.getroot().findall("testcase") if tc.find("failure") is not None]
+          print("BREAK1_HTTPA_SKIP_FAILED_CASES:", failed)
+          assert len(failed) == 4, f"Expected 4 http_a failures, got {failed}"
+          for key in ("SC05", "SC06", "SC07", "SC08"):
               assert any(key in name for name in failed), f"Missing {key} in {failed}"
-          print("BREAK_AND_RED_VERIFIED (3/22 scenarios turned RED as expected)")
+          print("REAL_BREAK_AND_RED_1_VERIFIED (4/4 http_a scenarios caught skipped downstream call)")
+          PYEOF
+
+          echo "=== Step A2: Real Break-and-Red #2 (patch DemoProtocolClients.callCoreTcp to return constant) ==="
+          python3 - << 'PYEOF'
+          p = "demo-protocol/src/main/java/com/demo/legacytwin/protocol/DemoProtocolClients.java"
+          src = open(p, encoding="utf-8").read()
+          old = 'byte[] body = jsonPayload.getBytes(GBK);'
+          new = 'if (true) { return "{\\"status\\":\\"OK\\",\\"channel\\":\\"core_tcp\\",\\"code\\":\\"0000\\"}"; } byte[] body = jsonPayload.getBytes(GBK);'
+          assert old in src, "Expected line not found in DemoProtocolClients.java"
+          open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+          PYEOF
+          mvn -B -pl demo-protocol install -DskipTests
+          set +e
+          mvn -B -pl demo-e2e test -Dtest=DemoTwinE2eTest > /tmp/e2e-break-coretcp.log 2>&1
+          BREAK2_RC=$?
+          set -e
+          git checkout -- demo-protocol/src/main/java/com/demo/legacytwin/protocol/DemoProtocolClients.java
+          mvn -B -pl demo-protocol install -DskipTests
+          if [ "$BREAK2_RC" -eq 0 ]; then
+            echo "ERROR: Break-and-red #2 (core_tcp constant return) unexpectedly passed!"
+            exit 1
+          fi
+          python3 - << 'PYEOF'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("demo-e2e/target/surefire-reports/TEST-com.demo.legacytwin.e2e.DemoTwinE2eTest.xml")
+          failed = [tc.attrib["name"] for tc in tree.getroot().findall("testcase") if tc.find("failure") is not None]
+          print("BREAK2_CORETCP_SKIP_FAILED_CASES:", failed)
+          assert len(failed) == 4, f"Expected 4 core_tcp failures, got {failed}"
+          for key in ("SC01", "SC02", "SC03", "SC04"):
+              assert any(key in name for name in failed), f"Missing {key} in {failed}"
+          print("REAL_BREAK_AND_RED_2_VERIFIED (4/4 core_tcp scenarios caught skipped downstream call)")
           PYEOF
 
           echo "=== Step B: Full green run (all 5 modules, 22 independent scenarios + 21 channel playbooks) ==="
           mvn -B test
+
+          echo "=== Step C: Assert all 7 stub channel counts > 0 on Linux ==="
+          python3 - << 'PYEOF'
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:19000/admin/counts", timeout=5) as r:
+              counts = json.loads(r.read().decode("utf-8"))
+          print("LINUX_STUB_COUNTS:", json.dumps(counts, sort_keys=True))
+          expected = ("core_tcp", "http_a", "http_b", "smtp", "declarative", "mq", "raw_tcp")
+          for ch in expected:
+              assert ch in counts and counts[ch] > 0, f"Linux channel {ch} count invalid: {counts}"
+          print("LINUX_7_CHANNEL_COUNTS_VERIFIED (all 7 > 0)")
+          PYEOF
 
       - name: Verify all 6 startup fault switches on real Java 8 process (6/6)
         working-directory: experiments/legacy-twin
@@ -136,10 +230,10 @@ jobs:
           export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
           mvn -B -pl demo-common org.pitest:pitest-maven:mutationCoverage -Djvm="$JAVA8_BIN"
 
-      - name: Run SpotBugs 4.10.5 CLI against JDK 8 compiled bytecode
+      - name: Run SpotBugs 4.10.5 CLI against JDK 8 compiled bytecode (-exitcode)
         working-directory: experiments/legacy-twin
         run: |
-          /tmp/twin-tools/spotbugs-4.10.5/bin/spotbugs -textui -effort:default demo-common/target/classes demo-protocol/target/classes demo-clients/target/classes demo-app/target/classes
+          /tmp/twin-tools/spotbugs-4.10.5/bin/spotbugs -textui -effort:default -exitcode demo-common/target/classes demo-protocol/target/classes demo-clients/target/classes demo-app/target/classes
 
       - name: Upload JUnit XML reports
         if: always()
@@ -167,7 +261,7 @@ jobs:
           distribution: temurin
           java-version: "8"
 
-      - name: Run start-twin.ps1 (Windows PowerShell 5.1) full flow & diagnostic collection
+      - name: Run start-twin.ps1 (Windows PowerShell 5.1) full flow, Runbook Step 5, and 7-channel counts check
         shell: powershell
         env:
           PYTHONUTF8: "1"
@@ -175,12 +269,30 @@ jobs:
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-twin.ps1 -Online
           python scripts\check_bypass_patch.py .
-          python -c "import json; d=json.load(open('diagnostics/diag-bundle.json', encoding='utf-8')); print('WIN_DIAG:', d['status'], d['fault_category'], d['stub_request_counts']); assert d['status']=='STARTED' and d['fault_category']=='NONE'"
+          python contracts\contract_verify.py
+          python -c "import json; d=json.load(open('diagnostics/diag-bundle.json', encoding='utf-8')); print('WIN_DIAG:', d['status'], d['fault_category'], 'counts_unavailable=', d['counts_unavailable'], 'stack_len=', len(d['first_exception_stack']), d['stub_request_counts']); assert d['status']=='STARTED' and d['fault_category']=='NONE' and not d['counts_unavailable']; assert len(d['first_exception_stack'])==0, f'Unexpected stack on success: {d[\"first_exception_stack\"]}'; chs=('core_tcp','http_a','http_b','smtp','declarative','mq','raw_tcp'); assert all(d['stub_request_counts'].get(c, 0) > 0 for c in chs), f'Missing/zero Windows channel counts: {d[\"stub_request_counts\"]}'; print('WIN_7_CHANNEL_COUNTS_VERIFIED (all 7 > 0)')"
 
-      - name: Upload Windows sanitized diagnostic bundle
+      - name: Verify Windows PowerShell 5.1 fault diagnostics classification (fault.crypto.init=true)
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+        working-directory: experiments/legacy-twin
+        run: |
+          $cp = "demo-common\target\classes;demo-protocol\target\classes;demo-clients\target\classes;demo-app\target\classes"
+          $ErrorActionPreference = "Continue"
+          & java -cp $cp -Dfault.crypto.init=true com.demo.legacytwin.app.DemoTwinApplication --once 2>&1 | Out-File -FilePath diagnostics\win-fault-crypto.log -Encoding utf8
+          $faultRc = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
+          if ($faultRc -eq 0) { throw "Expected fault.crypto.init=true to fail startup on Windows" }
+          python scripts\collect_diagnostics.py --collect --log diagnostics\win-fault-crypto.log --out-dir diagnostics-fault --exit-code $faultRc
+          python -c "import json; d=json.load(open('diagnostics-fault/diag-bundle.json', encoding='utf-8')); print('WIN_FAULT_DIAG:', d['status'], d['fault_category'], 'stack_len=', len(d['first_exception_stack'])); assert d['status']=='FAILED' and d['fault_category']=='CRYPTO' and len(d['first_exception_stack'])>0; print('WIN_FAULT_CLASSIFICATION_VERIFIED (CRYPTO)')"
+
+      - name: Upload Windows sanitized diagnostic bundles
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: legacy-twin-win-diagnostics
-          path: experiments/legacy-twin/diagnostics/diag-*
+          path: |
+            experiments/legacy-twin/diagnostics/diag-*
+            experiments/legacy-twin/diagnostics-fault/diag-*
           retention-days: 7

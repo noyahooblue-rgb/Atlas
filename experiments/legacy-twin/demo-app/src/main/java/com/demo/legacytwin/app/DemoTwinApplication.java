@@ -2,6 +2,7 @@ package com.demo.legacytwin.app;
 
 import com.demo.legacytwin.clients.DemoHttpClients;
 import com.demo.legacytwin.common.DemoRecord;
+import com.demo.legacytwin.common.SafetyConfigValidator;
 import com.demo.legacytwin.common.StartupFaultSwitches;
 import com.demo.legacytwin.protocol.DemoProtocolClients;
 import com.sun.net.httpserver.HttpExchange;
@@ -9,16 +10,14 @@ import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -32,34 +31,30 @@ public class DemoTwinApplication {
     private HttpServer server;
 
     public DemoTwinApplication(Properties props) {
-        this.props = props;
+        this.props = new Properties();
+        if (props != null) {
+            this.props.putAll(props);
+        }
     }
 
     public static Properties loadDefaultProperties() throws IOException {
+        String externalPath = System.getProperty("twin.config.file", "").trim();
+        if (!externalPath.isEmpty()) {
+            return SafetyConfigValidator.loadPropertiesFile(externalPath);
+        }
         Properties props = new Properties();
         try (InputStream in = DemoTwinApplication.class.getResourceAsStream("/demo-twin.properties")) {
             if (in != null) {
-                props.load(in);
+                try (InputStreamReader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+                    props.load(reader);
+                }
             }
         }
         return props;
     }
 
     public void validateSafetyGuards() {
-        for (String name : props.stringPropertyNames()) {
-            if (name.endsWith(".host")) {
-                String val = props.getProperty(name, "").trim();
-                if (!"LOOPBACK".equalsIgnoreCase(val) && !"localhost".equalsIgnoreCase(val)) {
-                    throw new IllegalStateException("安全门禁拒绝启动：配置项 " + name + " 未指向 LOOPBACK");
-                }
-            }
-        }
-        if ("true".equalsIgnoreCase(props.getProperty("twin.scheduler.enabled", "false"))) {
-            throw new IllegalStateException("安全门禁拒绝启动：定时任务未关闭");
-        }
-        if ("true".equalsIgnoreCase(props.getProperty("twin.discovery.register", "false"))) {
-            throw new IllegalStateException("安全门禁拒绝启动：服务注册未关闭");
-        }
+        SafetyConfigValidator.enforce(props);
     }
 
     public int start() throws IOException {
@@ -84,33 +79,12 @@ public class DemoTwinApplication {
         sendJson(ex, 200, "{\"status\":\"UP\",\"host\":\"LOOPBACK\",\"records\":" + memoryStore.size() + "}");
     }
 
-    private Set<String> getBrokenScenarios() {
-        String raw = System.getProperty("twin.inject.break.scenarios", "").trim();
-        Set<String> set = new HashSet<String>();
-        if (!raw.isEmpty()) {
-            for (String item : Arrays.asList(raw.split(","))) {
-                String t = item.trim();
-                if (!t.isEmpty()) {
-                    set.add(t);
-                }
-            }
-        }
-        return set;
-    }
-
     private void handleScenario(HttpExchange ex) throws IOException {
         String path = ex.getRequestURI().getPath();
         String scenarioId = path.substring(path.lastIndexOf('/') + 1);
         int timeoutMs = Integer.parseInt(System.getProperty("twin.client.timeout.ms",
                 props.getProperty("twin.client.timeout.ms", "350")));
         String channel = resolveChannel(scenarioId);
-
-        if (getBrokenScenarios().contains(scenarioId)) {
-            sendJson(ex, 200, "{\"scenario\":\"" + escapeJson(scenarioId)
-                    + "\",\"channel\":\"" + channel
-                    + "\",\"status\":\"BROKEN\",\"code\":\"ERR_INJECTED\",\"downstream\":\"injected-regression\"}");
-            return;
-        }
 
         try {
             String result;
@@ -199,6 +173,10 @@ public class DemoTwinApplication {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length >= 2 && "--validate-config".equals(args[0])) {
+            SafetyConfigValidator.main(new String[]{args[1]});
+            return;
+        }
         Properties props = loadDefaultProperties();
         DemoTwinApplication app = new DemoTwinApplication(props);
         int port = app.start();
