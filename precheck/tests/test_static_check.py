@@ -93,13 +93,16 @@ class TestStaticCheckTests(unittest.TestCase):
                 "  void t2() throws Exception { InetAddress.getAllByName(\"demo.internal\"); }",
                 "  void t3() throws Exception { InetAddress.getLocalHost(); }",
                 "  void t4(InetAddress a) throws Exception { a.isReachable(1000); }",
+                "  void t5() { new java.net.InetSocketAddress(\"demo.internal\", 8080); }",
+                "  void t6() { java.net.InetSocketAddress.createUnresolved(\"demo.internal\", 8080); }",
+                "  void t7() throws Exception { new java.net.MulticastSocket(); }",
                 "}",
             ]))
             rc, out, _ = _run_cli(["test-static-check", td, "--json"])
             self.assertEqual(rc, 1)
             data = json.loads(out)
             hit_lines = {h["line"] for h in data["hits"]}
-            self.assertTrue({3, 4, 5, 6}.issubset(hit_lines), data["hits"])
+            self.assertTrue({3, 4, 5, 6, 7, 8, 9}.issubset(hit_lines), data["hits"])
 
 if __name__ == "__main__":
     unittest.main()

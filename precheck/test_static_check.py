@@ -46,7 +46,9 @@ RULES = [
             r"\.\s*(?:openStream|openConnection)\s*\(|"
             r"\b(?:java\.net\.)?(?:HttpURLConnection|HttpsURLConnection|URLConnection)\b|"
             r"\b(?:java\.net\.)?Inet(?:4|6)?Address\s*\.\s*(?:getByName|getAllByName|getByAddress|getLocalHost)\s*\(|"
-            r"\b(?:java\.net\.)?Inet(?:4|6)?Address\b[^\n]*\.\s*(?:isReachable|getHostName|getCanonicalHostName)\s*\("
+            r"\b(?:java\.net\.)?Inet(?:4|6)?Address\b[^\n]*\.\s*(?:isReachable|getHostName|getCanonicalHostName)\s*\(|"
+            r"\bnew\s+(?:java\.net\.)?(?:InetSocketAddress|MulticastSocket)\s*\(|"
+            r"\b(?:java\.net\.)?InetSocketAddress\s*\.\s*createUnresolved\s*\("
         ),
         "测试代码禁止直接打开底层网络 Socket、URL 网络连接或发起 DNS 解析",
     ),
