@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "forbid_code_blocks": true,
   "code_block_languages": [
     "java", "python", "py", "sql", "xml", "js", "javascript", "ts", "typescript",
@@ -21,12 +21,17 @@
   "allowed_role_titles": [
     "研发负责人", "测试负责人", "技术负责人", "总工程师", "架构师", "产品经理",
     "项目经理", "运维负责人", "安全负责人", "管理员", "开发者", "用户", "审批人",
-    "复核人", "测试人员", "研发人员", "业务方", "科技方"
+    "复核人", "测试人员", "研发人员", "业务方", "科技方", "待定", "暂无", "未定",
+    "系统", "自动", "未知", "无"
   ],
   "allowed_placeholder_values": [
     "<HOME>", "<USER>", "<SECRET>", "<TOKEN>", "<PASSWORD>", "<HOST>", "<IP>",
-    "LOOPBACK", "REDACTED", "NONE", "NULL", "EMPTY", "N/A", "TBD", "DEMO", "EXAMPLE",
-    "TRUE", "FALSE", "****", "***"
+    "<KEY>", "<EMAIL>", "<NAME>", "<ACCOUNT>", "<URL>",
+    "LOOPBACK", "REDACTED", "***", "****", "******"
+  ],
+  "staff_id_patterns": [
+    "(?:工号|员工号|员工编号|人员编号|职员号|柜员号|操作员号|操作员|账号|用户名|登录名|登录账号)\\s*(?:[:=：#为是]|\\s)\\s*[\"']?([A-Za-z0-9._-]{3,24})[\"']?",
+    "(?i)\\b(?:staff[\\s_-]?id|emp(?:loyee)?[\\s_-]?(?:id|no|num|code)|worker[\\s_-]?id|badge[\\s_-]?(?:id|no)|user[\\s_-]?id|login[\\s_-]?id|account(?:[\\s_-]?(?:id|no|name))?|username|user_name)\\b\\s*(?:[:=：#]|\\s)\\s*[\"']?([A-Za-z0-9._-]{3,24})[\"']?"
   ],
   "custom_forbidden_keywords": []
 }

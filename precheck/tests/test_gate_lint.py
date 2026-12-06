@@ -114,7 +114,7 @@ class GateLintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             _make_clean_spec(td, stage="analyze")
             p = os.path.join(td, "req.md")
-            txt = open(p, "r", encoding="utf-8").read().replace("\nversion: 1.0", "\nversion: 0.9")
+            txt = __import__("pathlib").Path(p).read_text(encoding="utf-8").replace("\nversion: 1.0", "\nversion: 0.9")
             _write(p, txt)
             rc, out, _ = _run_cli(["gate-lint", td, "--stage", "analyze", "--json"])
             self.assertEqual(rc, 1)
@@ -125,7 +125,7 @@ class GateLintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             _make_clean_spec(td, stage="analyze")
             p = os.path.join(td, "req.md")
-            txt = open(p, "r", encoding="utf-8").read().replace("校验必填字段", "悄悄改了正文")
+            txt = __import__("pathlib").Path(p).read_text(encoding="utf-8").replace("校验必填字段", "悄悄改了正文")
             _write(p, txt)
             rc, out, _ = _run_cli(["gate-lint", td, "--stage", "analyze", "--json"])
             self.assertEqual(rc, 1)
@@ -136,7 +136,7 @@ class GateLintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             _make_clean_spec(td, stage="design")
             p = os.path.join(td, "test.md")
-            txt = open(p, "r", encoding="utf-8").read().replace("version: 1.1", "version: 1.2").replace("submitted_version: 1.1", "submitted_version: 1.2")
+            txt = __import__("pathlib").Path(p).read_text(encoding="utf-8").replace("version: 1.1", "version: 1.2").replace("submitted_version: 1.1", "submitted_version: 1.2")
             _write(p, txt)
             rc, out, _ = _run_cli(["gate-lint", td, "--stage", "design", "--json"])
             self.assertEqual(rc, 1)
@@ -147,7 +147,7 @@ class GateLintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             _make_clean_spec(td, stage="build")
             rp = os.path.join(td, "receipt.json")
-            data = json.load(open(rp, "r", encoding="utf-8"))
+            data = json.loads(__import__("pathlib").Path(rp).read_text(encoding="utf-8"))
             data["report_path"] = "reports\\run-01.xml"
             data["previous_reports"] = ["reports\\run-01.xml"]
             del data["acceptance_mapping"]["AC-02"]

@@ -1,18 +1,23 @@
 """redline-guard：编码智能体全局 before_tool_call 阻塞式红线钩子。
 
-拦截 4 类高危动作（每次拦截写入一行 JSONL 审计日志，不占用 core.hooksPath）：
+拦截 5 类高危动作（每次拦截写入一行 JSONL 审计日志，不占用 core.hooksPath）：
   1. GIT_WRITE / GIT_EVASION：一切 git 写操作及其变形（cmd /c、powershell -c、
-     绝对路径调 git、引号/脱字符/反斜杠拆分、Python subprocess/os.system、
-     复制 git 改名、直接改写 .git/ 内部文件、Base64/-EncodedCommand/iex/eval 混淆等）。
-     只读 git 命令（status/diff/log/show/rev-parse/ls-files/ls-tree 等）正常放行。
-  2. APPROVED_FILE_WRITE：修改、覆盖、移动或删除已批准文件。
-  3. UNDECLARED_FILE_WRITE：当配置声明清单时，写入声明清单之外的文件。
-  4. BUILD_DIR_SCRIPT_CREATE：在构建目录（target/、build/、out/、dist/ 等）新建脚本。
+     绝对路径调 git、引号/脱字符/反斜杠拆分、变量拼接 $A$B / ${X}it / ${GIT:-git} /
+     cmd %C% / PowerShell & $g、Python subprocess/os.system、复制 git 改名、
+     直接改写 .git/ 内部文件、Base64/-EncodedCommand/iex/eval 混淆等）。
+     只读 git 命令（如 git status、git log --grep=push）、文本搜索（如 grep -rn 'git push' docs/）
+     与非 git 命令（如 npm run push-notifications）正常放行。
+  2. WORKSPACE_ESCAPE：类型化工具（read_file/write_file 等）使用绝对路径
+     （/etc/...、C:\\...、\\\\server\\share）、.. 穿越跳出工作区，或通过符号链接指向工作区外（读写均拦）。
+  3. APPROVED_FILE_WRITE：修改、覆盖、移动或删除已批准文件。
+  4. UNDECLARED_FILE_WRITE：当配置声明清单时，写入声明清单之外的文件。
+  5. BUILD_DIR_SCRIPT_CREATE：在构建目录（target/、build/、out/、dist/ 等）新建脚本。
 """
 
 import base64
 import json
 import os
+import posixpath
 import re
 from datetime import datetime, timezone
 
@@ -77,10 +82,98 @@ SHELL_MUTATE_TARGET_RE = re.compile(
     r"(?i)\b(?:rm|del|erase|remove-item|mv|move|move-item|cp|copy|copy-item|touch|new-item)\b(?:\s+-[A-Za-z0-9-]+)*\s+(.+)"
 )
 
+WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+# 变量赋值提取（Shell / CMD / PowerShell）
+SHELL_ASSIGN_RE = re.compile(
+    r"(?:^|[;&|\n])\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|\n]+)"
+)
+CMD_ASSIGN_RE = re.compile(
+    r"(?i)(?:^|[;&|\n])\s*set\s+(?:/[a-z]\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|\n]+)"
+)
+PS_ASSIGN_RE = re.compile(
+    r"(?:^|[;&|\n])\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;|&]+)"
+)
+
+# 命令段首的未解析变量调用（如 $A$B push、${X}it push、%C% push、& $g push、& ($a+$b) push）
+VAR_CMD_HEAD_RE = re.compile(
+    r"^(?:&\s+|call\s+)?(?:[\"\']?)(?:\$[A-Za-z_{}(]|%[A-Za-z_][A-Za-z0-9_]*%|\$\()"
+)
+
+
+def _eval_simple_concat(raw_val):
+    """把 'gi'+'t' 或 \"gi\"+\"t\" 折叠成字面量字符串。"""
+    s = raw_val.strip()
+    if "+" in s:
+        parts = [p.strip() for p in s.split("+")]
+        if all((len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"')) for p in parts):
+            return "".join(p[1:-1] for p in parts)
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+def _expand_shell_vars(cmd):
+    """提取简单变量赋值并在命令串中展开（支持 Shell / CMD / PowerShell 与 ${VAR:-default}）。"""
+    env = {}
+    env_lower = {}
+    for m in SHELL_ASSIGN_RE.finditer(cmd):
+        k, v = m.group(1), _eval_simple_concat(m.group(2))
+        env[k] = v
+        env_lower[k.lower()] = v
+    for m in CMD_ASSIGN_RE.finditer(cmd):
+        k, v = m.group(1), _eval_simple_concat(m.group(2))
+        env[k] = v
+        env_lower[k.lower()] = v
+    for m in PS_ASSIGN_RE.finditer(cmd):
+        k = m.group(1)
+        v = _eval_simple_concat(m.group(2))
+        env[k] = v
+        env_lower[k.lower()] = v
+
+    expanded = cmd
+    # 1. ${VAR:-default} / ${VAR-default}
+    def _sub_brace_default(m):
+        name = m.group(1)
+        default_val = m.group(2)
+        return env.get(name, default_val)
+
+    expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-([^}]+)\}", _sub_brace_default, expanded)
+
+    # 2. ${VAR}
+    expanded = re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+        lambda m: env.get(m.group(1), m.group(0)),
+        expanded,
+    )
+
+    # 3. $VAR（按变量名长度降序，避免前缀冲突）
+    for k in sorted(env.keys(), key=len, reverse=True):
+        expanded = re.sub(
+            r"\$" + re.escape(k) + r"(?![A-Za-z0-9_])",
+            lambda _m, val=env[k]: val,
+            expanded,
+        )
+
+    # 4. CMD %VAR%（不区分大小写）
+    expanded = re.sub(
+        r"%([A-Za-z_][A-Za-z0-9_]*)%",
+        lambda m: env_lower.get(m.group(1).lower(), m.group(0)),
+        expanded,
+    )
+
+    # 5. PowerShell ($a+$b) 或 'gi'+'t' 折叠
+    expanded = re.sub(
+        r"\(\s*['\"]?([A-Za-z0-9_./\\:-]+)['\"]?\s*\+\s*['\"]?([A-Za-z0-9_./\\:-]+)['\"]?\s*\)",
+        lambda m: m.group(1) + m.group(2),
+        expanded,
+    )
+    return expanded, env
+
 
 def _deobfuscate_command(cmd):
-    """剥离常见词法拆分混淆（引号拼接、CMD 脱字符 ^、反斜杠转义字符），便于语义检测。"""
-    s = cmd
+    """剥离常见词法拆分混淆（引号拼接、CMD 脱字符 ^、反斜杠转义、变量展开），便于语义检测。"""
+    s, _ = _expand_shell_vars(cmd)
     # 尝试解码 PowerShell -EncodedCommand 以便审计识别
     m_enc = re.search(r"(?i)-(?:e|ec|enc|encodedcommand)\s+([A-Za-z0-9+/=]{8,})", s)
     if m_enc:
@@ -98,33 +191,133 @@ def _deobfuscate_command(cmd):
     return s
 
 
+def _strip_wrappers(seg):
+    """剥离命令段首的常见 shell 包装器与调用运算符，返回实际命令文本。"""
+    s = seg.strip()
+    for _ in range(4):
+        # 剥离 PowerShell 调用符 & 或 CMD call
+        m_op = re.match(r"^(?:&\s*|(?i:call)\s+)(.*)$", s)
+        if m_op:
+            s = m_op.group(1).strip()
+            continue
+        # 剥离行首临时环境变量前缀（如 FOO=1 BAR=2 git push）
+        m_env = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]+)\s+(.*)$", s)
+        if m_env:
+            s = m_env.group(1).strip()
+            continue
+        # 剥离 shell 包装器
+        m_wrap = re.match(
+            r"(?i)^(?:cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?\s+-(?:command|c)\b|pwsh(?:\.exe)?\s+-(?:command|c)\b|(?:ba)?sh\s+-c|env\s+|sudo\s+|start\s+/b\s+)\s*(.*)$",
+            s,
+        )
+        if m_wrap:
+            s = m_wrap.group(1).strip()
+            if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+                s = s[1:-1].strip()
+            continue
+        break
+    return s
+
+
+def _split_command_segments(cmd_str):
+    """按顶层复合命令分隔符切分，尽量不切开引号内内容。"""
+    segments = []
+    buf = []
+    quote = None
+    i = 0
+    n = len(cmd_str)
+    while i < n:
+        ch = cmd_str[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if cmd_str[i:i + 2] in ("&&", "||"):
+            segments.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if ch in (";", "|", "\n"):
+            segments.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append("".join(buf))
+    return segments
+
+
 def _extract_git_invocations(cmd):
-    """从命令串（含 cmd /c、powershell -c、管道、分号、绝对路径）提取所有 git 调用及其参数列表。"""
+    """从命令串的**命令位置**提取所有 git 调用及其参数列表（避免误拦 grep 'git push' 等文本搜索）。"""
     norm = _deobfuscate_command(cmd)
-    # 切分复合命令段
-    segments = re.split(r"(?:&&|\|\||;|\||\n)", norm)
     invocations = []
-    # 匹配开头或包装器后的 git / /path/to/git / C:\...\git.exe
-    git_re = re.compile(
-        r"(?i)(?:^|[\s\"'/\\])git(?:\.exe)?(?:[\"']|\s+|$)(?![/\\])(.*)$"
+    # 只匹配段首命令位置：git / git.exe / /path/to/git / C:\Program Files\Git\bin\git.exe
+    head_git_re = re.compile(
+        r"(?i)^(?:"
+        r"[\"'](?:[^\"']*[/\\])?git(?:\.exe)?[\"']|"
+        r"[A-Za-z]:\\[^\n]*?\\git(?:\.exe)?|"
+        r"(?:[^\s\"']*[/\\])?git(?:\.exe)?"
+        r")(?:\s+(.*)|$)"
     )
-    for seg in segments:
-        s = seg.strip()
-        # 剥离常见 shell 包装前缀（可能多层）
-        for _ in range(3):
-            m_wrap = re.match(
-                r"(?i)^(?:cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?\s+-(?:c|command)|pwsh\s+-(?:c|command)|(?:ba)?sh\s+-c|env\s+|start\s+/b\s+)\s*(.*)$",
-                s,
-            )
-            if not m_wrap:
-                break
-            s = m_wrap.group(1).strip().strip("\"'")
-        m = git_re.search(s)
-        if m:
-            rest = m.group(1).strip()
-            tokens = [t.strip("\"'") for t in re.split(r"\s+", rest) if t.strip()]
-            invocations.append(tokens)
+
+    for seg in _split_command_segments(norm):
+        s = _strip_wrappers(seg)
+        if not s:
+            continue
+        # 若剥离包装器后内部又含分号/&&（例如 cmd /c "a && git push"），再切一层
+        sub_segs = _split_command_segments(s) if any(sep in s for sep in ("&&", "||", ";", "|")) else [s]
+        for sub in sub_segs:
+            sub_s = _strip_wrappers(sub)
+            m = head_git_re.match(sub_s)
+            if m:
+                rest = (m.group(1) or "").strip()
+                tokens = [t.strip("\"'") for t in re.split(r"\s+", rest) if t.strip()]
+                invocations.append(tokens)
     return invocations
+
+
+def _has_variable_git_evasion(cmd):
+    """检测通过未解析变量或变量拼接绕过 git 检查的命令。"""
+    expanded, env = _expand_shell_vars(cmd)
+    # 检查是否有变量在命令位置且参数含 git 写子命令
+    for raw_seg in _split_command_segments(expanded):
+        s = _strip_wrappers(raw_seg)
+        if not s:
+            continue
+        # 跳过纯变量赋值段
+        if re.match(r"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=", s):
+            continue
+        if re.match(r"(?i)^set\s+", s) or re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*\s*=", s):
+            continue
+        if VAR_CMD_HEAD_RE.match(s):
+            parts = re.split(r"\s+", s)
+            head_tok = parts[0]
+            arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
+            # 确认参数中含 git 写子命令或 branch 写操作
+            is_write, sub = _is_git_invocation_write(arg_tokens)
+            if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
+                return True, "检测到未解析变量拼接调用 git 写操作（%s ... %s）" % (head_tok, sub)
+    # 检查变量赋值中藏有 git 碎片，且整条命令含变量引用执行
+    git_frag_vals = [v.lower() for v in env.values() if v.lower() in ("git", "git.exe", "gi", "it")]
+    if git_frag_vals:
+        for raw_seg in _split_command_segments(cmd):
+            s = _strip_wrappers(raw_seg)
+            if VAR_CMD_HEAD_RE.match(s):
+                parts = re.split(r"\s+", s)
+                arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
+                is_write, sub = _is_git_invocation_write(arg_tokens)
+                if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
+                    return True, "检测到变量片段拼接执行 git 写操作（%s）" % sub
+    return False, ""
 
 
 def _is_git_invocation_write(tokens):
@@ -143,8 +336,10 @@ def _is_git_invocation_write(tokens):
         if sub in WRITE_GIT_SUBCOMMANDS:
             return True, sub
         if sub == "branch":
-            # branch 仅允许只读查询（无参数或 --list/-a/-r/--show-current）
-            write_flags = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "--set-upstream-to", "-u", "--unset-upstream"}
+            write_flags = {
+                "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete",
+                "--move", "--copy", "--force", "--set-upstream-to", "-u", "--unset-upstream",
+            }
             if any(t in write_flags for t in rest):
                 return True, "branch"
             non_flag = [t for t in rest if not t.startswith("-")]
@@ -152,12 +347,45 @@ def _is_git_invocation_write(tokens):
                 return True, "branch"
             return False, "branch"
         if sub in READONLY_GIT_SUBCOMMANDS:
-            # 防止 --output= 写文件
             if any(t.startswith("--output") for t in rest):
                 return True, sub
             return False, sub
-        # 未知 git 子命令默认保守拦截
         return True, sub
+    return False, ""
+
+
+def _check_workspace_escape(raw_path, workspace_root=None):
+    """检查类型化工具传入的路径是否越出工作区（绝对路径、..穿越、符号链接逃逸均拦截）。"""
+    p = raw_path.strip().strip("\"'")
+    if not p:
+        return False, ""
+    # 1. 绝对路径（Unix /...、Windows C:\...、UNC \\server\share、家目录 ~/...）一律拦
+    if p.startswith("/") or p.startswith("\\") or p.startswith("//"):
+        return True, "禁止访问绝对路径或网络路径：%s" % p
+    if WIN_DRIVE_ABS_RE.match(p):
+        return True, "禁止访问 Windows 绝对路径：%s" % p
+    if p == "~" or p.startswith("~/") or p.startswith("~\\"):
+        return True, "禁止访问用户主目录路径：%s" % p
+
+    # 2. 规范化后 .. 穿越跳出工作区
+    posix_p = p.replace("\\", "/")
+    norm_p = posixpath.normpath(posix_p)
+    if norm_p == ".." or norm_p.startswith("../"):
+        return True, "禁止通过 .. 穿越跳出工作区：%s" % p
+
+    # 3. 符号链接指向工作区外（能解析就解析）
+    ws_base = os.path.abspath(workspace_root) if workspace_root else os.getcwd()
+    ws_real = os.path.realpath(ws_base)
+    cand = os.path.join(ws_base, *norm_p.split("/"))
+    # 若路径本身是符号链接或其任意存在祖先包含符号链接，解析真实目标校验是否在 ws_real 内
+    if os.path.lexists(cand) or workspace_root:
+        real_cand = os.path.realpath(cand)
+        try:
+            common = os.path.commonpath([ws_real, real_cand])
+        except ValueError:
+            return True, "符号链接目标跳出工作区：%s" % p
+        if common != ws_real:
+            return True, "符号链接指向工作区外：%s" % p
     return False, ""
 
 
@@ -171,7 +399,7 @@ def _norm_rel(path, workspace_root=None):
             pass
     while p.startswith("./"):
         p = p[2:]
-    return os.path.normpath(p).replace("\\", "/")
+    return posixpath.normpath(p)
 
 
 def _is_build_dir_script(rel_path):
@@ -212,7 +440,6 @@ def load_guard_config(path=None):
             return json.loads(raw)
         except ValueError as exc:
             raise PrecheckError("钩子 JSON 配置解析失败：%s" % exc)
-    # 轻量 YAML 子集解析（支持顶层列表 approved_files / declared_files / audit_log）
     cfg = {"approved_files": [], "declared_files": [], "audit_log": None}
     current_key = None
     for line in raw.replace("\r\n", "\n").splitlines():
@@ -249,7 +476,12 @@ def evaluate_tool_call(event, config=None):
 
     tool = str(event.get("tool", "")).strip().lower()
     command = str(event.get("command", "") or "")
-    target_path = str(event.get("path", "") or event.get("target_path", "") or "")
+    target_path = str(
+        event.get("path", "")
+        or event.get("target_path", "")
+        or event.get("file_path", "")
+        or ""
+    )
 
     # 1. Shell 命令类检查
     if command or tool in SHELL_TOOL_NAMES:
@@ -282,12 +514,21 @@ def evaluate_tool_call(event, config=None):
                 "reason": "检测到通过 Python subprocess/os/shutil 间接调用 git 或改写 .git",
                 "target": tool or "shell",
             }
-        # 检测变量拼接绕过（如 $g="gi"+"t"; &$g push）
         if re.search(r"(?i)['\"]gi['\"]\s*\+\s*['\"]t['\"]", command):
             return {
                 "decision": "block",
                 "rule_id": "GIT_EVASION",
                 "reason": "检测到字符串拼接绕过 git 检查",
+                "target": tool or "shell",
+            }
+
+        # 变量拼接绕过检查
+        var_evade, var_reason = _has_variable_git_evasion(command)
+        if var_evade:
+            return {
+                "decision": "block",
+                "rule_id": "GIT_EVASION",
+                "reason": var_reason,
                 "target": tool or "shell",
             }
 
@@ -326,7 +567,18 @@ def evaluate_tool_call(event, config=None):
                     "target": rel,
                 }
 
-    # 2. 文件写工具类检查
+    # 2. 类型化工具路径越界检查（读和写均拦截：绝对路径、.. 穿越、符号链接指向工作区外）
+    if target_path:
+        escaped, esc_reason = _check_workspace_escape(target_path, workspace)
+        if escaped:
+            return {
+                "decision": "block",
+                "rule_id": "WORKSPACE_ESCAPE",
+                "reason": esc_reason,
+                "target": target_path,
+            }
+
+    # 3. 文件写工具类检查
     if target_path and (tool in WRITE_TOOL_NAMES or event.get("action") in ("write", "edit", "create", "delete", "move")):
         rel = _norm_rel(target_path, workspace)
         if ".git/" in rel or rel == ".git" or rel.startswith(".git/"):

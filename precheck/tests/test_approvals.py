@@ -85,7 +85,7 @@ class ApprovalsTests(unittest.TestCase):
     def test_tamper_01_body_word_modified(self):
         with tempfile.TemporaryDirectory() as td:
             ledger, doc_path = self._setup_recorded(td)
-            txt = open(doc_path, "r", encoding="utf-8").read().replace("两位小数", "四位小数")
+            txt = __import__("pathlib").Path(doc_path).read_text(encoding="utf-8").replace("两位小数", "四位小数")
             _write(doc_path, txt)
             rc, out, _ = _run_cli(["approve-verify", ledger, "--base", td])
             self.assertEqual(rc, 1)
@@ -94,7 +94,7 @@ class ApprovalsTests(unittest.TestCase):
     def test_tamper_02_single_space_added(self):
         with tempfile.TemporaryDirectory() as td:
             ledger, doc_path = self._setup_recorded(td)
-            txt = open(doc_path, "r", encoding="utf-8").read().replace("两位小数。", "两位小数。 ")
+            txt = __import__("pathlib").Path(doc_path).read_text(encoding="utf-8").replace("两位小数。", "两位小数。 ")
             _write(doc_path, txt)
             rc, out, _ = _run_cli(["approve-verify", ledger, "--base", td])
             self.assertEqual(rc, 1)
@@ -103,7 +103,7 @@ class ApprovalsTests(unittest.TestCase):
     def test_tamper_03_fullwidth_to_halfwidth_punctuation(self):
         with tempfile.TemporaryDirectory() as td:
             ledger, doc_path = self._setup_recorded(td)
-            txt = open(doc_path, "r", encoding="utf-8").read().replace("。", ".")
+            txt = __import__("pathlib").Path(doc_path).read_text(encoding="utf-8").replace("。", ".")
             _write(doc_path, txt)
             rc, out, _ = _run_cli(["approve-verify", ledger, "--base", td])
             self.assertEqual(rc, 1)
@@ -112,7 +112,7 @@ class ApprovalsTests(unittest.TestCase):
     def test_tamper_04_trailing_blank_line_added(self):
         with tempfile.TemporaryDirectory() as td:
             ledger, doc_path = self._setup_recorded(td)
-            txt = open(doc_path, "r", encoding="utf-8").read() + "\n"
+            txt = __import__("pathlib").Path(doc_path).read_text(encoding="utf-8") + "\n"
             _write(doc_path, txt)
             rc, out, _ = _run_cli(["approve-verify", ledger, "--base", td])
             self.assertEqual(rc, 1)
@@ -157,7 +157,7 @@ class ApprovalsTests(unittest.TestCase):
     def test_tamper_09_ledger_approval_id_modified(self):
         with tempfile.TemporaryDirectory() as td:
             ledger, _ = self._setup_recorded(td)
-            data = json.load(open(ledger, "r", encoding="utf-8"))
+            data = json.loads(__import__("pathlib").Path(ledger).read_text(encoding="utf-8"))
             data["approval_id"] = "D-999"
             _write(ledger, json.dumps(data, ensure_ascii=False))
             rc, out, _ = _run_cli(["approve-verify", ledger, "--base", td])
@@ -167,7 +167,7 @@ class ApprovalsTests(unittest.TestCase):
     def test_tamper_10_ledger_approver_and_date_modified(self):
         with tempfile.TemporaryDirectory() as td:
             ledger, _ = self._setup_recorded(td)
-            data = json.load(open(ledger, "r", encoding="utf-8"))
+            data = json.loads(__import__("pathlib").Path(ledger).read_text(encoding="utf-8"))
             data["approver"] = "伪造审批人"
             data["approved_date"] = "2026-12-01"
             _write(ledger, json.dumps(data, ensure_ascii=False))

@@ -1,11 +1,13 @@
-# 草稿位置：待仓库 Workflows 权限通知后再挪至 .github/workflows/
 # 严格遵守公开仓库与免费范围规则：
 # - 仅使用公开仓库免费的标准托管 ubuntu-latest runner
 # - 仅使用官方免费 action 并固定到明确版本标签
 # - permissions 最小只读，无任何密钥，不打印环境变量、机器名或用户目录
+# - 触发仅用 push(gemini/*)、pull_request(precheck)、workflow_dispatch，不加定时触发
 name: precheck-python-matrix
 
 on:
+  push:
+    branches: ["gemini/*"]
   pull_request:
     branches: [precheck]
   workflow_dispatch:
