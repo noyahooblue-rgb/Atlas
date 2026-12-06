@@ -1,0 +1,184 @@
+# 严格遵守公开仓库与免费范围规则（k8v9fwdh / mgg9gg7r）：
+# - 仅使用公开仓库免费的标准托管 ubuntu-latest / windows-latest runner
+# - 仅使用官方免费 action 并固定版本标签，无任何密钥，不打印环境变量/机器名/用户目录
+# - 下载官方工具均核对 SHA-256；artifact 保留期 7 天
+# - 触发仅用 push(gemini/*)、pull_request(main)、workflow_dispatch，不加定时触发
+name: legacy-twin-ci
+
+on:
+  push:
+    branches: ["gemini/*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-jdk8-maven325-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Temurin JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Download & SHA-256 verify Apache Maven 3.2.5 and SpotBugs 4.10.5
+        run: |
+          mkdir -p /tmp/twin-tools
+          curl -fLsS "https://archive.apache.org/dist/maven/maven-3/3.2.5/binaries/apache-maven-3.2.5-bin.tar.gz" -o /tmp/twin-tools/maven-3.2.5.tar.gz
+          echo "8c190264bdf591ff9f1268dc0ad940a2726f9e958e367716a09b8aaa7e74a755  /tmp/twin-tools/maven-3.2.5.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/twin-tools/maven-3.2.5.tar.gz -C /tmp/twin-tools
+
+          curl -fLsS "https://github.com/spotbugs/spotbugs/releases/download/4.10.5/spotbugs-4.10.5.tgz" -o /tmp/twin-tools/spotbugs-4.10.5.tgz
+          echo "cce3244900cc215ccd9f5a8db29ed9468fc47824faf662f4fad005343d96007e  /tmp/twin-tools/spotbugs-4.10.5.tgz" | sha256sum -c -
+          tar -xzf /tmp/twin-tools/spotbugs-4.10.5.tgz -C /tmp/twin-tools
+
+      - name: Run Python stub, contract, diagnostic, and anti-bypass tests
+        working-directory: experiments/legacy-twin
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 scripts/check_bypass_patch.py .
+
+      - name: Compile all 5 modules & run demo-common unit tests (JDK 8 + Maven 3.2.5)
+        working-directory: experiments/legacy-twin
+        run: |
+          export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
+          mvn -B -V test-compile
+          mvn -B -pl demo-common test
+
+      - name: Verify E2E MUST FAIL when stubs are not running (anti-fake-pass)
+        working-directory: experiments/legacy-twin
+        run: |
+          export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
+          set +e
+          mvn -B -pl demo-e2e test -Dtest=DemoTwinE2eTest > /tmp/e2e-nostub.log 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "ERROR: E2E passed without stubs!"
+            exit 1
+          fi
+          echo "ANTI_FAKE_PASS_VERIFIED: E2E failed cleanly (rc=$RC) when stubs were down."
+
+      - name: Run 22 independent scenarios + 21 channel playbook E2E + 3-scenario break-and-red verification
+        working-directory: experiments/legacy-twin
+        run: |
+          export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
+          python3 stubs/multi_channel_stubs.py > /tmp/stubs.log 2>&1 &
+          STUB_PID=$!
+          trap 'kill "$STUB_PID" 2>/dev/null || true' EXIT
+          python3 -c '
+          import time, urllib.request
+          for _ in range(30):
+              try:
+                  with urllib.request.urlopen("http://localhost:19000/admin/health", timeout=1) as r:
+                      if r.status == 200:
+                          break
+              except Exception:
+                  time.sleep(0.2)
+          else:
+              raise SystemExit("Stubs failed to start")
+          '
+
+          echo "=== Step A: Break-and-red verification (3 scenarios injected broken must fail) ==="
+          set +e
+          mvn -B -pl demo-e2e test -Dtest=DemoTwinE2eTest -Dtwin.inject.break.scenarios=SC-01,SC-06,SC-15 > /tmp/e2e-break.log 2>&1
+          BREAK_RC=$?
+          set -e
+          if [ "$BREAK_RC" -eq 0 ]; then
+            echo "ERROR: Break-and-red check unexpectedly passed!"
+            exit 1
+          fi
+          python3 - << 'PYEOF'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("demo-e2e/target/surefire-reports/TEST-com.demo.legacytwin.e2e.DemoTwinE2eTest.xml")
+          root = tree.getroot()
+          failed = [tc.attrib["name"] for tc in root.findall("testcase") if tc.find("failure") is not None]
+          print("BREAK_AND_RED_FAILED_CASES:", failed)
+          assert len(failed) == 3, f"Expected 3 failures, got {failed}"
+          for key in ("SC01", "SC06", "SC15"):
+              assert any(key in name for name in failed), f"Missing {key} in {failed}"
+          print("BREAK_AND_RED_VERIFIED (3/22 scenarios turned RED as expected)")
+          PYEOF
+
+          echo "=== Step B: Full green run (all 5 modules, 22 independent scenarios + 21 channel playbooks) ==="
+          mvn -B test
+
+      - name: Verify all 6 startup fault switches on real Java 8 process (6/6)
+        working-directory: experiments/legacy-twin
+        run: |
+          python3 scripts/verify_startup_faults.py
+
+      - name: Record JDK 8 java path for PIT target JVM
+        run: |
+          echo "JAVA8_BIN=$(which java)" >> "$GITHUB_ENV"
+
+      - name: Set up Temurin JDK 17 for PIT 1.17.4 & SpotBugs 4.10.5 CLI
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify PIT 1.17.4 with PowerMock exclusion against JDK 8 bytecode
+        working-directory: experiments/legacy-twin
+        run: |
+          export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
+          mvn -B -pl demo-common org.pitest:pitest-maven:mutationCoverage -Djvm="$JAVA8_BIN"
+
+      - name: Run SpotBugs 4.10.5 CLI against JDK 8 compiled bytecode
+        working-directory: experiments/legacy-twin
+        run: |
+          /tmp/twin-tools/spotbugs-4.10.5/bin/spotbugs -textui -effort:default demo-common/target/classes demo-protocol/target/classes demo-clients/target/classes demo-app/target/classes
+
+      - name: Upload JUnit XML reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-twin-linux-reports
+          path: |
+            experiments/legacy-twin/*/target/surefire-reports/*.xml
+          retention-days: 7
+
+  windows-powershell51-script-verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Temurin JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Run start-twin.ps1 (Windows PowerShell 5.1) full flow & diagnostic collection
+        shell: powershell
+        working-directory: experiments/legacy-twin
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-twin.ps1 -Online
+          python scripts\check_bypass_patch.py .
+          python -c "import json; d=json.load(open('diagnostics/diag-bundle.json', encoding='utf-8')); print('WIN_DIAG:', d['status'], d['fault_category'], d['stub_request_counts']); assert d['status']=='STARTED' and d['fault_category']=='NONE'"
+
+      - name: Upload Windows sanitized diagnostic bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-twin-win-diagnostics
+          path: experiments/legacy-twin/diagnostics/diag-*
+          retention-days: 7

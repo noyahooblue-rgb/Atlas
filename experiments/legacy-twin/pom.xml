@@ -18,6 +18,29 @@
         <module>demo-e2e</module>
     </modules>
 
+    <!-- Maven 3.2.5 默认 super POM 指向旧 HTTP central，此处显式使用 HTTPS 以支持公开 CI 无密钥拉依赖；
+         内网离线构建时使用 mvn -o -s settings-offline.xml 不访问外网。 -->
+    <repositories>
+        <repository>
+            <id>central</id>
+            <name>Central Repository</name>
+            <url>https://repo.maven.apache.org/maven2</url>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+        </repository>
+    </repositories>
+    <pluginRepositories>
+        <pluginRepository>
+            <id>central</id>
+            <name>Central Plugin Repository</name>
+            <url>https://repo.maven.apache.org/maven2</url>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+        </pluginRepository>
+    </pluginRepositories>
+
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>1.8</maven.compiler.source>

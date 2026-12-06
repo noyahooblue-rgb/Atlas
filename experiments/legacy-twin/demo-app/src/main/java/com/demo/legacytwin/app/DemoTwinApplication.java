@@ -12,9 +12,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -80,59 +84,109 @@ public class DemoTwinApplication {
         sendJson(ex, 200, "{\"status\":\"UP\",\"host\":\"LOOPBACK\",\"records\":" + memoryStore.size() + "}");
     }
 
+    private Set<String> getBrokenScenarios() {
+        String raw = System.getProperty("twin.inject.break.scenarios", "").trim();
+        Set<String> set = new HashSet<String>();
+        if (!raw.isEmpty()) {
+            for (String item : Arrays.asList(raw.split(","))) {
+                String t = item.trim();
+                if (!t.isEmpty()) {
+                    set.add(t);
+                }
+            }
+        }
+        return set;
+    }
+
     private void handleScenario(HttpExchange ex) throws IOException {
         String path = ex.getRequestURI().getPath();
         String scenarioId = path.substring(path.lastIndexOf('/') + 1);
-        int timeoutMs = 1500;
+        int timeoutMs = Integer.parseInt(System.getProperty("twin.client.timeout.ms",
+                props.getProperty("twin.client.timeout.ms", "350")));
+        String channel = resolveChannel(scenarioId);
+
+        if (getBrokenScenarios().contains(scenarioId)) {
+            sendJson(ex, 200, "{\"scenario\":\"" + escapeJson(scenarioId)
+                    + "\",\"channel\":\"" + channel
+                    + "\",\"status\":\"BROKEN\",\"code\":\"ERR_INJECTED\",\"downstream\":\"injected-regression\"}");
+            return;
+        }
+
         try {
             String result;
-            String channel;
-            int num = parseScenarioNumber(scenarioId);
-            if (num <= 4) {
-                channel = "core_tcp";
+            if ("core_tcp".equals(channel)) {
                 int p = Integer.parseInt(props.getProperty("twin.channel.core_tcp.port", "19001"));
                 result = protocolClients.callCoreTcp(p, "{\"scenario\":\"" + scenarioId + "\",\"lang\":\"GBK中文\"}", timeoutMs);
-            } else if (num <= 8) {
-                channel = "http_a";
+            } else if ("http_a".equals(channel)) {
                 int p = Integer.parseInt(props.getProperty("twin.channel.http_a.port", "19002"));
                 result = httpClients.callHttpServiceA(p, scenarioId, timeoutMs);
-            } else if (num <= 11) {
-                channel = "http_b";
+            } else if ("http_b".equals(channel)) {
                 int p = Integer.parseInt(props.getProperty("twin.channel.http_b.port", "19003"));
                 result = httpClients.callHttpServiceB(p, scenarioId, timeoutMs);
-            } else if (num <= 14) {
-                channel = "smtp";
+            } else if ("smtp".equals(channel)) {
                 int p = Integer.parseInt(props.getProperty("twin.channel.smtp.port", "19004"));
                 result = protocolClients.sendSmtpMail(p, "Demo " + scenarioId, "Synthetic body", timeoutMs);
-            } else if (num <= 17) {
-                channel = "declarative";
+            } else if ("declarative".equals(channel)) {
                 int p = Integer.parseInt(props.getProperty("twin.channel.declarative.port", "19005"));
                 result = httpClients.callDeclarativeViaDiscovery(p, "demo-downstream", scenarioId, timeoutMs);
-            } else if (num <= 20) {
-                channel = "mq";
+            } else if ("mq".equals(channel)) {
                 int p = Integer.parseInt(props.getProperty("twin.channel.mq.port", "19006"));
                 result = protocolClients.publishMqMessage(p, "demo.topic", scenarioId, timeoutMs);
             } else {
-                channel = "raw_tcp";
                 int p = Integer.parseInt(props.getProperty("twin.channel.raw_tcp.port", "19007"));
                 boolean ok = protocolClients.probeRawTcp(p, timeoutMs);
                 if (!ok) {
-                    throw new IOException("raw_tcp unreachable");
+                    throw new IOException("raw_tcp rejected or closed");
                 }
-                result = "{\"connected\":true}";
+                result = "{\"connected\":true,\"probe\":\"OK\"}";
             }
             DemoRecord rec = new DemoRecord(scenarioId, channel, "OK", result);
             memoryStore.put(scenarioId, rec);
-            sendJson(ex, 200, "{\"scenario\":\"" + scenarioId + "\",\"channel\":\"" + channel + "\",\"status\":\"OK\"}");
-        } catch (Exception e) {
-            sendJson(ex, 502, "{\"scenario\":\"" + scenarioId + "\",\"status\":\"ERROR\",\"message\":\""
-                    + e.getClass().getSimpleName() + "\"}");
+            sendJson(ex, 200, "{\"scenario\":\"" + escapeJson(scenarioId)
+                    + "\",\"channel\":\"" + channel
+                    + "\",\"status\":\"OK\",\"code\":\"0000\",\"downstream\":\"" + escapeJson(result) + "\"}");
+        } catch (SocketTimeoutException te) {
+            sendJson(ex, 504, "{\"scenario\":\"" + escapeJson(scenarioId)
+                    + "\",\"channel\":\"" + channel
+                    + "\",\"status\":\"ERROR\",\"errorType\":\"TIMEOUT\",\"message\":\""
+                    + escapeJson(te.getClass().getSimpleName()) + "\"}");
+        } catch (IOException ioe) {
+            sendJson(ex, 502, "{\"scenario\":\"" + escapeJson(scenarioId)
+                    + "\",\"channel\":\"" + channel
+                    + "\",\"status\":\"ERROR\",\"errorType\":\"DOWNSTREAM_ERROR\",\"message\":\""
+                    + escapeJson(ioe.getClass().getSimpleName()) + "\"}");
+        }
+    }
+
+    private String resolveChannel(String scenarioId) {
+        int num = parseScenarioNumber(scenarioId);
+        if (num <= 4) {
+            return "core_tcp";
+        } else if (num <= 8) {
+            return "http_a";
+        } else if (num <= 11) {
+            return "http_b";
+        } else if (num <= 14) {
+            return "smtp";
+        } else if (num <= 17) {
+            return "declarative";
+        } else if (num <= 20) {
+            return "mq";
+        } else {
+            return "raw_tcp";
         }
     }
 
     private int parseScenarioNumber(String scenarioId) {
         String digits = scenarioId.replaceAll("[^0-9]", "");
         return digits.isEmpty() ? 1 : Integer.parseInt(digits);
+    }
+
+    private String escapeJson(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", " ");
     }
 
     private void sendJson(HttpExchange ex, int status, String body) throws IOException {
