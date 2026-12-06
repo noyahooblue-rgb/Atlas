@@ -280,7 +280,7 @@ jobs:
         run: |
           $cp = "demo-common\target\classes;demo-protocol\target\classes;demo-clients\target\classes;demo-app\target\classes"
           $ErrorActionPreference = "Continue"
-          & java -cp $cp -Dfault.crypto.init=true com.demo.legacytwin.app.DemoTwinApplication --once 2>&1 | Out-File -FilePath diagnostics\win-fault-crypto.log -Encoding utf8
+          & java -cp $cp "-Dfault.crypto.init=true" com.demo.legacytwin.app.DemoTwinApplication --once 2>&1 | Out-File -FilePath diagnostics\win-fault-crypto.log -Encoding utf8
           $faultRc = $LASTEXITCODE
           $ErrorActionPreference = "Stop"
           if ($faultRc -eq 0) { throw "Expected fault.crypto.init=true to fail startup on Windows" }
