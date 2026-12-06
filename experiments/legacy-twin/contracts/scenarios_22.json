@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "description": "22 个全虚构场景合同（覆盖 7 通道，用于端到端回归与消费方契约基线）",
+  "scenarios": [
+    {"id": "SC-01", "channel": "core_tcp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-02", "channel": "core_tcp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-03", "channel": "core_tcp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-04", "channel": "core_tcp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-05", "channel": "http_a", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-06", "channel": "http_a", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-07", "channel": "http_a", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-08", "channel": "http_a", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-09", "channel": "http_b", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-10", "channel": "http_b", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-11", "channel": "http_b", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-12", "channel": "smtp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-13", "channel": "smtp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-14", "channel": "smtp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-15", "channel": "declarative", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-16", "channel": "declarative", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-17", "channel": "declarative", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-18", "channel": "mq", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-19", "channel": "mq", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-20", "channel": "mq", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-21", "channel": "raw_tcp", "mode": "normal", "expect_status": "OK"},
+    {"id": "SC-22", "channel": "raw_tcp", "mode": "normal", "expect_status": "OK"}
+  ]
+}
