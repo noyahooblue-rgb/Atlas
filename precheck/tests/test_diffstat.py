@@ -45,9 +45,12 @@ class DiffstatTests(unittest.TestCase):
     def write(self, rel, data):
         path = os.path.join(self.repo, *rel.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        mode = "wb" if isinstance(data, bytes) else "w"
-        with open(path, mode) as fh:
-            fh.write(data)
+        if isinstance(data, bytes):
+            with open(path, "wb") as fh:
+                fh.write(data)
+        else:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(data)
         return path
 
     def stat(self, base="HEAD", includes=None, excludes=None):

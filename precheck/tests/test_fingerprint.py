@@ -225,8 +225,11 @@ class SnapshotVerifyTests(FingerprintTestBase):
         folder = os.path.join(raw_root, b"gbk")
         os.makedirs(folder, exist_ok=True)
         name = "报告".encode("gbk") + b".txt"
-        with open(os.path.join(folder, name), "wb") as fh:
-            fh.write(b"data\n")
+        try:
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(b"data\n")
+        except (OSError, UnicodeDecodeError):
+            self.skipTest("当前文件系统不支持非 UTF-8 原始字节文件名（如 Windows NTFS）")
         manifest = self.snapshot(os.path.join(self.root, "gbk"))
         code, _text = self.verify(manifest)
         self.assertEqual(code, 0)
