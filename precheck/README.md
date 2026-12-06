@@ -213,3 +213,47 @@ python -m unittest discover -s precheck/tests -v
 - 本工具在 Linux + Python 3.12 上开发测试，语法按 Python 3.8
   兼容编写；Windows 特有路径形态（盘符、反斜杠）在代码中按
   os.sep/altsep 统一处理，但未在真实 Windows 机器上跑过测试。
+
+
+## 新增子命令（LOOP-A 工具大包）
+
+以下子命令同样仅使用 Python 标准库、对被检文件只读，支持 `--json`、`--encoding`，退出码沿用 `0` 通过 / `1` 检查不通过 / `2` 参数或读取错误。
+
+### gate-lint（规格工作流门禁预演）
+```bat
+python -m precheck gate-lint specs/demo --stage analyze
+python -m precheck gate-lint specs/demo --stage delivery --stage-map custom_map.json
+```
+- 默认四阶段：`analyze` / `design` / `build` / `delivery`；可通过 `--stage-map` 指定自定义阶段别名与规则映射。
+- 必须显式传 `--stage` 或 `--rules`，无参调用直接退出 2。
+
+### approve-record / approve-verify（批准作废与台账防篡改）
+```bat
+python -m precheck approve-record approvals.json --doc req.md --approval-id D-101 --approver 技术负责人 --code-commit <SHA> --spec-commit <SHA>
+python -m precheck approve-verify approvals.json --base specs/demo --code-commit <SHA> --spec-commit <SHA>
+```
+- 正文哈希严格采用两步规范化：去 UTF-8 BOM、统一 CRLF → LF（剥离审批块后计算）；空格、标点等任何实质改动或文件改名/移动均报“批准已作废”。
+- 修改台账中的批准号、批准人、日期或哈希字段会报“台账被改”。
+
+### relay pack / relay unpack（一键往返、脱敏检查与一屏决策卡）
+```bat
+python -m precheck relay pack outbox -o bundle.zip --card-out decision-card.md
+python -m precheck relay unpack bundle.zip -o inbox
+```
+- 打包前按 `precheck/rules/default_redline_rules.json`（可用 `--rules` 替换）扫描 IP、主机名、URL、账号、密码、真实姓名、验证码密钥、令牌、源码块及未替换为 `<HOME>` 的用户路径；命中即拒绝打包并报 `file:line`。
+
+### whitelist-check / receipt-check / skill-backup / skill-restore
+```bat
+python -m precheck whitelist-check . --declared declared.txt --config precheck/rules/default_whitelist_config.json
+python -m precheck receipt-check receipt.json --test-plan test.md --code-commit <SHA>
+python -m precheck skill-backup my-skill -o backup.zip --manifest backup.json
+python -m precheck skill-restore backup.zip --manifest backup.json --target restored-skill
+```
+- **注意（whitelist-check）**：默认 `--max-files`（3）与 `--max-lines`（30）仅为占位值，**阈值待定**，实际使用时可通过 `--config` 配置文件覆盖。
+
+### redline-guard 与 test-static-check（全局钩子与测试静态检查）
+```bat
+python -m precheck redline-guard --config precheck/hooks/hooks.yaml --audit-log audit.jsonl --tool run_command --command "git status"
+python -m precheck test-static-check src/test
+```
+- `precheck/hooks/hooks.yaml` 提供全局 `before_tool_call` 阻塞钩子示例，不占用也不修改 git 全局 `core.hooksPath`，无需管理员权限。

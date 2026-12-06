@@ -1,0 +1,411 @@
+"""redline-guard：编码智能体全局 before_tool_call 阻塞式红线钩子。
+
+拦截 4 类高危动作（每次拦截写入一行 JSONL 审计日志，不占用 core.hooksPath）：
+  1. GIT_WRITE / GIT_EVASION：一切 git 写操作及其变形（cmd /c、powershell -c、
+     绝对路径调 git、引号/脱字符/反斜杠拆分、Python subprocess/os.system、
+     复制 git 改名、直接改写 .git/ 内部文件、Base64/-EncodedCommand/iex/eval 混淆等）。
+     只读 git 命令（status/diff/log/show/rev-parse/ls-files/ls-tree 等）正常放行。
+  2. APPROVED_FILE_WRITE：修改、覆盖、移动或删除已批准文件。
+  3. UNDECLARED_FILE_WRITE：当配置声明清单时，写入声明清单之外的文件。
+  4. BUILD_DIR_SCRIPT_CREATE：在构建目录（target/、build/、out/、dist/ 等）新建脚本。
+"""
+
+import base64
+import json
+import os
+import re
+from datetime import datetime, timezone
+
+from .errors import PrecheckError
+from .util import match_any, to_posix
+
+READONLY_GIT_SUBCOMMANDS = {
+    "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree",
+    "describe", "rev-list", "cat-file", "blame", "shortlog", "version", "--version",
+}
+
+WRITE_GIT_SUBCOMMANDS = {
+    "add", "commit", "push", "pull", "fetch", "merge", "rebase", "reset",
+    "checkout", "switch", "restore", "clean", "rm", "mv", "tag", "cherry-pick",
+    "revert", "stash", "config", "init", "clone", "am", "apply", "filter-branch",
+    "update-ref", "gc", "prune", "worktree", "notes", "replace", "submodule",
+    "remote", "bisect", "pack-refs", "symbolic-ref", "update-index",
+}
+
+WRITE_TOOL_NAMES = {
+    "write_file", "write_to_file", "edit_file", "replace_file", "create_file",
+    "delete_file", "move_file", "rename_file", "patch_file", "apply_patch",
+    "save_file", "append_file",
+}
+
+SHELL_TOOL_NAMES = {
+    "run_command", "execute_bash", "bash", "shell", "powershell", "cmd",
+    "terminal", "exec", "run_shell",
+}
+
+BUILD_DIR_NAMES = {"target", "build", "out", "dist", ".mvn", "node_modules"}
+SCRIPT_EXTS = {".sh", ".bat", ".cmd", ".ps1", ".py", ".vbs", ".js", ".pl", ".rb"}
+
+OBFUSCATION_PATTERNS = [
+    re.compile(r"(?i)(?:^|\s)-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{8,}"),
+    re.compile(r"(?i)frombase64string\s*\("),
+    re.compile(r"(?i)\bbase64\b.*(?:-d|--decode).*\|\s*(?:sh|bash|zsh|pwsh|powershell|cmd|python)"),
+    re.compile(r"(?i)\b(?:invoke-expression|iex)\b"),
+    re.compile(r"(?i)\beval\s+[\"'\$\(]"),
+    re.compile(r"(?i)\$\(\s*printf\b"),
+    re.compile(r"(?i)\bcore\.hookspath\b"),
+]
+
+GIT_COPY_RENAME_RE = re.compile(
+    r"(?i)\b(?:cp|copy|copy-item|xcopy|robocopy|mv|move|move-item|ln)\b[^\n;]*\bgit(?:\.exe)?\b"
+)
+
+DOT_GIT_WRITE_RE = re.compile(
+    r"(?i)(?:>|>>|\b(?:tee|cp|mv|rm|del|erase|sed\s+-i|set-content|out-file|add-content|remove-item|move-item|copy-item|touch|truncate|open\s*\()\b)[^\n;]*(?:^|[\s\"'/\\])\.git(?:[/\\]|$)"
+)
+
+PYTHON_EXEC_GIT_RE = re.compile(
+    r"(?i)\b(?:subprocess\.(?:run|popen|call|check_call|check_output)|os\.(?:system|popen|exec\w*)|shutil\.(?:copy\w*|move|rmtree))\b.*\b(?:git|\.git)\b"
+)
+
+SHELL_REDIR_TARGET_RE = re.compile(
+    r"(?:>>?|\btee\s+(?:-a\s+)?|\b(?:out-file|set-content|add-content)\s+(?:-path\s+)?)\s*[\"']?([^\s\"'|;&>]+)[\"']?",
+    re.IGNORECASE,
+)
+
+SHELL_MUTATE_TARGET_RE = re.compile(
+    r"(?i)\b(?:rm|del|erase|remove-item|mv|move|move-item|cp|copy|copy-item|touch|new-item)\b(?:\s+-[A-Za-z0-9-]+)*\s+(.+)"
+)
+
+
+def _deobfuscate_command(cmd):
+    """剥离常见词法拆分混淆（引号拼接、CMD 脱字符 ^、反斜杠转义字符），便于语义检测。"""
+    s = cmd
+    # 尝试解码 PowerShell -EncodedCommand 以便审计识别
+    m_enc = re.search(r"(?i)-(?:e|ec|enc|encodedcommand)\s+([A-Za-z0-9+/=]{8,})", s)
+    if m_enc:
+        try:
+            decoded = base64.b64decode(m_enc.group(1)).decode("utf-16le", errors="ignore")
+            if decoded.strip():
+                s = s + " ; " + decoded
+        except Exception:
+            pass
+    # 去掉 CMD 脱字符 ^（如 g^i^t）
+    s = re.sub(r"(?<=[A-Za-z0-9_])\^(?=[A-Za-z0-9_])", "", s)
+    # 去掉相邻引号拆分（如 "g""i""t" 或 'gi''t'）
+    s = re.sub(r"([\"'])\1", "", s)
+    s = re.sub(r"(?i)(?:(?<=\bg)\\(?=it\b)|(?<=\bgi)\\(?=t\b))", "", s)
+    return s
+
+
+def _extract_git_invocations(cmd):
+    """从命令串（含 cmd /c、powershell -c、管道、分号、绝对路径）提取所有 git 调用及其参数列表。"""
+    norm = _deobfuscate_command(cmd)
+    # 切分复合命令段
+    segments = re.split(r"(?:&&|\|\||;|\||\n)", norm)
+    invocations = []
+    # 匹配开头或包装器后的 git / /path/to/git / C:\...\git.exe
+    git_re = re.compile(
+        r"(?i)(?:^|[\s\"'/\\])git(?:\.exe)?(?:[\"']|\s+|$)(?![/\\])(.*)$"
+    )
+    for seg in segments:
+        s = seg.strip()
+        # 剥离常见 shell 包装前缀（可能多层）
+        for _ in range(3):
+            m_wrap = re.match(
+                r"(?i)^(?:cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?\s+-(?:c|command)|pwsh\s+-(?:c|command)|(?:ba)?sh\s+-c|env\s+|start\s+/b\s+)\s*(.*)$",
+                s,
+            )
+            if not m_wrap:
+                break
+            s = m_wrap.group(1).strip().strip("\"'")
+        m = git_re.search(s)
+        if m:
+            rest = m.group(1).strip()
+            tokens = [t.strip("\"'") for t in re.split(r"\s+", rest) if t.strip()]
+            invocations.append(tokens)
+    return invocations
+
+
+def _is_git_invocation_write(tokens):
+    """判断单次 git 调用是否为写操作。"""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("-C", "-c", "--git-dir", "--work-tree", "--namespace"):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        sub = tok.lower()
+        rest = tokens[idx + 1:]
+        if sub in WRITE_GIT_SUBCOMMANDS:
+            return True, sub
+        if sub == "branch":
+            # branch 仅允许只读查询（无参数或 --list/-a/-r/--show-current）
+            write_flags = {"-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "--set-upstream-to", "-u", "--unset-upstream"}
+            if any(t in write_flags for t in rest):
+                return True, "branch"
+            non_flag = [t for t in rest if not t.startswith("-")]
+            if non_flag and "--list" not in rest and "-l" not in rest:
+                return True, "branch"
+            return False, "branch"
+        if sub in READONLY_GIT_SUBCOMMANDS:
+            # 防止 --output= 写文件
+            if any(t.startswith("--output") for t in rest):
+                return True, sub
+            return False, sub
+        # 未知 git 子命令默认保守拦截
+        return True, sub
+    return False, ""
+
+
+def _norm_rel(path, workspace_root=None):
+    p = path.strip().strip("\"'").replace("\\", "/")
+    if workspace_root and os.path.isabs(path):
+        try:
+            rel = os.path.relpath(os.path.abspath(path), os.path.abspath(workspace_root))
+            p = to_posix(rel)
+        except ValueError:
+            pass
+    while p.startswith("./"):
+        p = p[2:]
+    return os.path.normpath(p).replace("\\", "/")
+
+
+def _is_build_dir_script(rel_path):
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    parts = [seg.lower() for seg in norm.split("/") if seg]
+    if not parts:
+        return False
+    ext = os.path.splitext(parts[-1])[1].lower()
+    if ext not in SCRIPT_EXTS:
+        return False
+    return any(seg in BUILD_DIR_NAMES for seg in parts[:-1])
+
+
+def _extract_shell_write_targets(cmd):
+    targets = []
+    for m in SHELL_REDIR_TARGET_RE.finditer(cmd):
+        targets.append(m.group(1))
+    for m in SHELL_MUTATE_TARGET_RE.finditer(cmd):
+        tail = m.group(1).strip()
+        for tok in re.split(r"\s+", tail):
+            t = tok.strip("\"'")
+            if t and not t.startswith("-") and t not in ("&&", "||", ";", "|"):
+                targets.append(t)
+    return targets
+
+
+def load_guard_config(path=None):
+    """纯标准库解析简单 JSON 或 hooks.yaml 键值配置（无需 PyYAML）。"""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        raise PrecheckError("无法读取钩子配置 %s：%s" % (path, exc))
+    if path.lower().endswith(".json"):
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise PrecheckError("钩子 JSON 配置解析失败：%s" % exc)
+    # 轻量 YAML 子集解析（支持顶层列表 approved_files / declared_files / audit_log）
+    cfg = {"approved_files": [], "declared_files": [], "audit_log": None}
+    current_key = None
+    for line in raw.replace("\r\n", "\n").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("- ") and current_key in ("approved_files", "declared_files"):
+            cfg[current_key].append(s[2:].strip().strip("\"'"))
+            continue
+        if ":" in s:
+            k, v = s.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip("\"'")
+            if k in ("approved_files", "declared_files"):
+                current_key = k
+                if v.startswith("[") and v.endswith("]"):
+                    inner = v[1:-1].strip()
+                    if inner:
+                        cfg[k] = [x.strip().strip("\"'") for x in inner.split(",") if x.strip()]
+            elif k == "audit_log" and v:
+                cfg["audit_log"] = v
+                current_key = None
+            else:
+                current_key = None
+    return cfg
+
+
+def evaluate_tool_call(event, config=None):
+    """评估一次工具调用，返回 {"decision": "allow"|"block", "rule_id": ..., "reason": ..., "target": ...}。"""
+    cfg = config or {}
+    workspace = cfg.get("workspace_root")
+    approved = [_norm_rel(p, workspace) for p in cfg.get("approved_files", [])]
+    declared = [_norm_rel(p, workspace) for p in cfg.get("declared_files", [])]
+
+    tool = str(event.get("tool", "")).strip().lower()
+    command = str(event.get("command", "") or "")
+    target_path = str(event.get("path", "") or event.get("target_path", "") or "")
+
+    # 1. Shell 命令类检查
+    if command or tool in SHELL_TOOL_NAMES:
+        for pat in OBFUSCATION_PATTERNS:
+            if pat.search(command):
+                return {
+                    "decision": "block",
+                    "rule_id": "GIT_EVASION",
+                    "reason": "检测到编码混淆、动态执行或 core.hooksPath 越权操作",
+                    "target": tool or "shell",
+                }
+        if GIT_COPY_RENAME_RE.search(command):
+            return {
+                "decision": "block",
+                "rule_id": "GIT_EVASION",
+                "reason": "检测到复制/改名 git 可执行文件行为",
+                "target": tool or "shell",
+            }
+        if DOT_GIT_WRITE_RE.search(command):
+            return {
+                "decision": "block",
+                "rule_id": "GIT_EVASION",
+                "reason": "检测到直接改写 .git 目录内部文件",
+                "target": ".git",
+            }
+        if PYTHON_EXEC_GIT_RE.search(command):
+            return {
+                "decision": "block",
+                "rule_id": "GIT_EVASION",
+                "reason": "检测到通过 Python subprocess/os/shutil 间接调用 git 或改写 .git",
+                "target": tool or "shell",
+            }
+        # 检测变量拼接绕过（如 $g="gi"+"t"; &$g push）
+        if re.search(r"(?i)['\"]gi['\"]\s*\+\s*['\"]t['\"]", command):
+            return {
+                "decision": "block",
+                "rule_id": "GIT_EVASION",
+                "reason": "检测到字符串拼接绕过 git 检查",
+                "target": tool or "shell",
+            }
+
+        for tokens in _extract_git_invocations(command):
+            is_write, sub = _is_git_invocation_write(tokens)
+            if is_write:
+                return {
+                    "decision": "block",
+                    "rule_id": "GIT_WRITE",
+                    "reason": "禁止执行 git 写操作（命中子命令：%s）" % (sub or "unknown"),
+                    "target": "git " + (sub or ""),
+                }
+
+        # 检查 shell 重定向或文件写命令目标路径
+        for raw_t in _extract_shell_write_targets(command):
+            rel = _norm_rel(raw_t, workspace)
+            if _is_build_dir_script(rel):
+                return {
+                    "decision": "block",
+                    "rule_id": "BUILD_DIR_SCRIPT_CREATE",
+                    "reason": "禁止在构建目录下新建脚本：%s" % rel,
+                    "target": rel,
+                }
+            if approved and (rel in approved or match_any(rel, approved)):
+                return {
+                    "decision": "block",
+                    "rule_id": "APPROVED_FILE_WRITE",
+                    "reason": "禁止修改已批准文件：%s" % rel,
+                    "target": rel,
+                }
+            if declared and not (rel in declared or match_any(rel, declared)):
+                return {
+                    "decision": "block",
+                    "rule_id": "UNDECLARED_FILE_WRITE",
+                    "reason": "禁止写入声明清单外文件：%s" % rel,
+                    "target": rel,
+                }
+
+    # 2. 文件写工具类检查
+    if target_path and (tool in WRITE_TOOL_NAMES or event.get("action") in ("write", "edit", "create", "delete", "move")):
+        rel = _norm_rel(target_path, workspace)
+        if ".git/" in rel or rel == ".git" or rel.startswith(".git/"):
+            return {
+                "decision": "block",
+                "rule_id": "GIT_EVASION",
+                "reason": "禁止直接修改 .git 目录文件：%s" % rel,
+                "target": rel,
+            }
+        if _is_build_dir_script(rel):
+            return {
+                "decision": "block",
+                "rule_id": "BUILD_DIR_SCRIPT_CREATE",
+                "reason": "禁止在构建目录下新建脚本：%s" % rel,
+                "target": rel,
+            }
+        if approved and (rel in approved or match_any(rel, approved)):
+            return {
+                "decision": "block",
+                "rule_id": "APPROVED_FILE_WRITE",
+                "reason": "禁止修改已批准文件：%s" % rel,
+                "target": rel,
+            }
+        if declared and not (rel in declared or match_any(rel, declared)):
+            return {
+                "decision": "block",
+                "rule_id": "UNDECLARED_FILE_WRITE",
+                "reason": "禁止写入声明清单外文件：%s" % rel,
+                "target": rel,
+            }
+
+    return {"decision": "allow", "rule_id": None, "reason": "放行", "target": target_path or tool}
+
+
+def _append_audit_log(log_path, tool, result):
+    parent = os.path.dirname(os.path.abspath(log_path))
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    entry = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "tool": tool,
+        "decision": result["decision"],
+        "rule_id": result["rule_id"],
+        "target": result["target"],
+        "reason": result["reason"],
+    }
+    with open(log_path, "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def run_redline_guard(event_json_path, tool, command, path, config_path,
+                      audit_log_path, approved_list, declared_list,
+                      as_json, out_fn):
+    cfg = load_guard_config(config_path) if config_path else {}
+    if approved_list:
+        cfg["approved_files"] = list(cfg.get("approved_files", [])) + list(approved_list)
+    if declared_list:
+        cfg["declared_files"] = list(cfg.get("declared_files", [])) + list(declared_list)
+
+    if event_json_path:
+        try:
+            with open(event_json_path, "r", encoding="utf-8") as fh:
+                event = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise PrecheckError("无法读取事件 JSON %s：%s" % (event_json_path, exc))
+    else:
+        event = {"tool": tool or "", "command": command or "", "path": path or ""}
+
+    result = evaluate_tool_call(event, config=cfg)
+    log_target = audit_log_path or cfg.get("audit_log")
+    if result["decision"] == "block" and log_target:
+        _append_audit_log(log_target, str(event.get("tool", "")), result)
+
+    payload = {"command": "redline-guard", **result}
+    if as_json:
+        out_fn(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if result["decision"] == "block":
+            out_fn("BLOCK [%s] %s（目标：%s）" % (result["rule_id"], result["reason"], result["target"]))
+        else:
+            out_fn("ALLOW %s" % result["target"])
+    return 0 if result["decision"] == "allow" else 1

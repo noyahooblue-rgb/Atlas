@@ -1,0 +1,15 @@
+# 全局编码智能体 before_tool_call 阻塞式红线钩子配置示例
+# 注意：本配置由智能体全局配置加载，不占用、不修改 git 全局 core.hooksPath，无需管理员权限。
+version: 1
+mode: blocking
+hook_point: before_tool_call
+command: python -m precheck redline-guard --config precheck/hooks/hooks.yaml --audit-log precheck-redline-audit.jsonl --event-json
+audit_log: precheck-redline-audit.jsonl
+
+# 受保护的已批准文件（示例，按需求替换为实际相对路径）
+approved_files:
+  - specs/demo-req/req.md
+  - specs/demo-req/design.md
+
+# 允许修改的声明清单（留空则不限制未声明写入，仅按上面红线拦截）
+declared_files: []

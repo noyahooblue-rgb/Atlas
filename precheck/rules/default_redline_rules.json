@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "forbid_code_blocks": true,
+  "code_block_languages": [
+    "java", "python", "py", "sql", "xml", "js", "javascript", "ts", "typescript",
+    "go", "c", "cpp", "csharp", "cs", "sh", "bash", "powershell", "ps1", "bat", "cmd",
+    "groovy", "kotlin", "kt", "ruby", "php", "perl", "yaml", "yml", "properties"
+  ],
+  "allowed_host_suffixes_ignore_exts": [
+    "py", "java", "json", "md", "xml", "yml", "yaml", "txt", "sh", "ps1", "bat",
+    "jar", "zip", "log", "csv", "html", "htm", "js", "css", "sql", "properties",
+    "conf", "cfg", "ini", "toml", "exe", "tgz", "gz", "class", "lock", "pdf",
+    "docx", "xlsx", "pptx", "png", "jpg", "jpeg", "svg", "gif", "kt", "groovy",
+    "gradle", "pom", "out", "err", "tmp", "bak", "old", "new", "spec", "test"
+  ],
+  "allowed_code_prefixes": [
+    "com.demo.", "java.", "javax.", "org.junit.", "org.mockito.", "org.powermock.",
+    "org.springframework.", "org.apache.", "org.slf4j.", "org.hamcrest.",
+    "io.netty.", "lombok.", "precheck.", "unittest.", "os.", "sys.", "re.", "json."
+  ],
+  "allowed_role_titles": [
+    "研发负责人", "测试负责人", "技术负责人", "总工程师", "架构师", "产品经理",
+    "项目经理", "运维负责人", "安全负责人", "管理员", "开发者", "用户", "审批人",
+    "复核人", "测试人员", "研发人员", "业务方", "科技方"
+  ],
+  "allowed_placeholder_values": [
+    "<HOME>", "<USER>", "<SECRET>", "<TOKEN>", "<PASSWORD>", "<HOST>", "<IP>",
+    "LOOPBACK", "REDACTED", "NONE", "NULL", "EMPTY", "N/A", "TBD", "DEMO", "EXAMPLE",
+    "TRUE", "FALSE", "****", "***"
+  ],
+  "custom_forbidden_keywords": []
+}
