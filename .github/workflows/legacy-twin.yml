@@ -270,7 +270,7 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-twin.ps1 -Online
           python scripts\check_bypass_patch.py .
           python contracts\contract_verify.py
-          python -c "import json; d=json.load(open('diagnostics/diag-bundle.json', encoding='utf-8')); print('WIN_DIAG:', d['status'], d['fault_category'], 'counts_unavailable=', d['counts_unavailable'], 'stack_len=', len(d['first_exception_stack']), d['stub_request_counts']); assert d['status']=='STARTED' and d['fault_category']=='NONE' and not d['counts_unavailable']; assert len(d['first_exception_stack'])==0, f'Unexpected stack on success: {d[\"first_exception_stack\"]}'; chs=('core_tcp','http_a','http_b','smtp','declarative','mq','raw_tcp'); assert all(d['stub_request_counts'].get(c, 0) > 0 for c in chs), f'Missing/zero Windows channel counts: {d[\"stub_request_counts\"]}'; print('WIN_7_CHANNEL_COUNTS_VERIFIED (all 7 > 0)')"
+          python -c "import json; d=json.load(open('diagnostics/diag-bundle.json', encoding='utf-8')); print('WIN_DIAG:', d['status'], d['fault_category'], 'counts_unavailable=', d['counts_unavailable'], 'stack_len=', len(d['first_exception_stack']), d['stub_request_counts']); assert d['status']=='STARTED' and d['fault_category']=='NONE' and not d['counts_unavailable']; assert len(d['first_exception_stack'])==0, d['first_exception_stack']; chs=('core_tcp','http_a','http_b','smtp','declarative','mq','raw_tcp'); assert all(d['stub_request_counts'].get(c, 0) > 0 for c in chs), d['stub_request_counts']; print('WIN_7_CHANNEL_COUNTS_VERIFIED (all 7 > 0)')"
 
       - name: Verify Windows PowerShell 5.1 fault diagnostics classification (fault.crypto.init=true)
         shell: powershell
