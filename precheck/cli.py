@@ -115,7 +115,7 @@ def build_parser():
 
     # --- 2. approve-record / approve-verify ---
     p_ar = sub.add_parser("approve-record", parents=[common],
-                          help="记录批准时的两步规范化正文哈希与双仓提交号")
+                          help="记录批准时的两步规范化正文哈希、审批块哈希与双仓提交号")
     p_ar.add_argument("ledger", help="新台账 JSON 输出路径")
     p_ar.add_argument("--doc", action="append", required=True,
                       help="待记录的规格文档路径（可多次指定）")
@@ -131,7 +131,7 @@ def build_parser():
                       help="剥离审批块名称（默认 stage-approvals）")
 
     p_av = sub.add_parser("approve-verify", parents=[common],
-                          help="复核批准台账与当前文档/双仓提交号（只读）")
+                          help="复核批准台账与当前文档正文/审批块/双仓提交号（只读）")
     p_av.add_argument("ledger", help="approvals.json 台账路径")
     p_av.add_argument("--base", default=None, help="文档基目录")
     p_av.add_argument("--code-commit", default=None, help="当前代码仓提交号")
@@ -206,6 +206,8 @@ def build_parser():
                       help="追加受保护的已批准文件路径")
     p_rg.add_argument("--declared", action="append", default=[],
                       help="追加允许写入的声明文件路径")
+    p_rg.add_argument("--allowed-temp-dir", default=None,
+                      help="允许写入临时文件的目录（相对 workspace_root），豁免未声明写入限制但仍防逃逸")
 
     p_tsc = sub.add_parser("test-static-check", parents=[common],
                            help="测试代码静态安全检查（只读）")
@@ -278,7 +280,7 @@ def main(argv=None):
             return redline_guard.run_redline_guard(
                 args.event_json, args.tool, args.tool_command, args.path,
                 args.config, args.audit_log, args.approved, args.declared,
-                args.json, _out)
+                args.json, _out, allowed_temp_dir=args.allowed_temp_dir)
         if args.command == "test-static-check":
             return test_static_check.run_test_static_check(
                 args.paths, args.output, args.json, _out)

@@ -1,4 +1,4 @@
-"""relay pack/unpack 与 sanitize 脱敏扫描测试（覆盖多通道还原、扩展类别、收紧豁免与零误报）。"""
+"""relay pack/unpack 与 sanitize 脱敏扫描测试（覆盖多通道还原、6 类定点补漏、收紧豁免与零误报）。"""
 
 import base64
 import io
@@ -64,6 +64,82 @@ class RelaySanitizeTests(unittest.TestCase):
         for idx, s in enumerate(samples):
             hits = scan_text(s, "sample_%d.md" % idx)
             self.assertGreater(len(hits), 0, "漏检样本 #%d: %s" % (idx, s))
+
+    def test_rework2_six_categories_all_caught(self):
+        # 1. 键名拆词（. / _ / - / 驼峰）匹配 credential(s) / pass / pwd / password
+        key_samples = [
+            "spring.datasource.pass=MyDbPass99",
+            "app.auth.password: SecVal_88",
+            "redis.cluster.pwd = rpwd_7711",
+            "admin_pwd=AdminSec88",
+            "pass_word: PwVal_1234",
+            "userPass=CamelPass77",
+            "service.credential=cred_998877",
+            "api-credentials: creds_abc123",
+            "\"db.pass\": \"jsonPass88\"",
+        ]
+        for s in key_samples:
+            hits = scan_text(s, "key_split.md")
+            self.assertTrue(any(h["rule_id"] == "SECRET_TOKEN" for h in hits), "漏检键名拆词: %s -> %s" % (s, hits))
+
+        # 2. 无 =/: 自由文本口令/令牌 + 固定前缀令牌无视前文
+        freetext_samples = [
+            "请使用会话令牌 tok_9988776655 登录",
+            "临时口令 MyTempPass8899 请妥善保管",
+            "token abc123456789",
+            "前缀密钥sk-1234567890abcdefghij已失效",
+            "旧令牌ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456需吊销",
+            "凭证github_pat_11ABCDEFGH012345678901234567890在此",
+            "云密钥AKIAIOSFODNN7EXAMPLE泄漏",
+            "机器人xoxb-1234567890-1234567890-abcdef123456",
+        ]
+        for s in freetext_samples:
+            hits = scan_text(s, "freetext.md")
+            self.assertTrue(any(h["rule_id"] == "SECRET_TOKEN" for h in hits), "漏检自由文本/前缀令牌: %s -> %s" % (s, hits))
+
+        # 3. 中文直连 URL / 主机名 / IP（无空格无标点）
+        cjk_adjacent = [
+            ("请访问https://portal.example.org/docs/v1查看详情", "URL"),
+            ("目标地址10.24.1.88端口未开放", "IP_ADDR"),
+            ("节点db01.internal状态异常", "HOSTNAME"),
+            ("接口位于http://app-node-01.corp:8080/api下面", "URL"),
+        ]
+        for s, expected_rule in cjk_adjacent:
+            hits = scan_text(s, "cjk_adj.md")
+            self.assertTrue(any(h["rule_id"] == expected_rule for h in hits), "漏检中文直连(%s): %s -> %s" % (expected_rule, s, hits))
+
+        # 4. JSON 转义斜杠 \/
+        json_slash = '{"endpoint": "https:\\/\\/portal.example.org\\/api\\/v2", "jdbc": "http:\\/\\/10.24.1.88\\/health"}'
+        hits_js = scan_text(json_slash, "json_slash.json")
+        self.assertTrue(any(h["rule_id"] == "URL" and h["transform"] == "json_slash" for h in hits_js), hits_js)
+
+        # 5. Base64 URL-safe (-/_)、无 = 补位、嵌在引号或长串内
+        raw_secret = b"https://portal.example.org/a?k=1&v=2"
+        urlsafe_unpadded = base64.urlsafe_b64encode(raw_secret).decode("ascii").rstrip("=")
+        b64_cases = [
+            '{"payload":"%s"}' % urlsafe_unpadded,
+            "data:text/plain;base64,%s" % urlsafe_unpadded,
+            "prefix=%s&end=1" % base64.b64encode(b"db_password=UnpaddedSec9").decode("ascii").rstrip("="),
+        ]
+        for s in b64_cases:
+            hits = scan_text(s, "b64_ext.md")
+            self.assertTrue(any(h["transform"] == "base64_decode" for h in hits), "漏检 Base64 变体: %s -> %s" % (s, hits))
+
+        # 6. 零宽字符拆字 + HTML 实体还原
+        zw_samples = [
+            ("pass\u200bword=Real\u200cSecret99", "SECRET_TOKEN", "zero_width"),
+            ("10.\u200d24.1\u2060.88", "IP_ADDR", "zero_width"),
+            ("htt\ufeffps://portal.example.org/api", "URL", "zero_width"),
+            ("&#x70;assword=HtmlSec9988", "SECRET_TOKEN", "html_entity"),
+            ("&#112;assword=DecHtmlSec77", "SECRET_TOKEN", "html_entity"),
+            ("https:&#x2F;&#x2F;portal.example.org&#x2F;docs", "URL", "html_entity"),
+        ]
+        for s, rule_id, transform in zw_samples:
+            hits = scan_text(s, "zw_html.md")
+            self.assertTrue(
+                any(h["rule_id"] == rule_id and h["transform"] == transform for h in hits),
+                "漏检(%s/%s): %r -> %s" % (rule_id, transform, s, hits),
+            )
 
     def test_transform_restoration_channels(self):
         # 1. NFKC 全角转半角（含全角 captchaKey 与全角 IP）
@@ -139,6 +215,9 @@ class RelaySanitizeTests(unittest.TestCase):
             "样式颜色 #ff00aa 与 rgb(255, 128, 0)，覆盖率 98.5%，坐标 (1.3521, 103.8198)。",
             "配置项 token_count=12、password_min_length=8、secret_mode=strict。",
             "本轮修改 2 个文件共 18 行，测试 87/87 全部通过。",
+            "回归检查 pass: 87/87，bypass: true，compass_mode=north。",
+            "本文档说明 token policy 与 password rotation 流程，不含真实凭据。",
+            "请参考 HTML 实体 &amp; 与 &lt;tag&gt; 的转义规范。",
         ]
         for idx, s in enumerate(clean_samples):
             hits = scan_text(s, "clean_%d.md" % idx)

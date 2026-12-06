@@ -3,7 +3,8 @@
 扫描测试源码（.java / .kt / .groovy / .py）中的沙箱逃逸与越权模式：
   TEST_RUNTIME_EXEC     Runtime.getRuntime().exec / Runtime.exec / 反射调用 Runtime
   TEST_PROCESS_BUILDER  ProcessBuilder / java.lang.ProcessBuilder / subprocess 进程执行
-  TEST_NETWORK_SOCKET   Socket / ServerSocket / DatagramSocket / SocketChannel / 外联连接
+  TEST_NETWORK_SOCKET   Socket / ServerSocket / DatagramSocket / SocketChannel /
+                        URL.openStream / URL.openConnection / HttpURLConnection / URLConnection
   TEST_OUTSIDE_WRITE    工作区外文件写入（绝对路径、父目录穿越 ..、user.home 等）
 """
 
@@ -39,9 +40,12 @@ RULES = [
         re.compile(
             r"\bnew\s+(?:java\.net\.)?(?:Socket|ServerSocket|DatagramSocket)\s*\(|"
             r"\bSocketChannel\.open\s*\(|"
-            r"\b(?:java\.net\.)?Socket\b\s+\w+\s*="
+            r"\b(?:java\.net\.)?Socket\b\s+\w+\s*=|"
+            r"\bnew\s+(?:java\.net\.)?URL\s*\([^\n]*\)\s*\.\s*(?:openStream|openConnection)\s*\(|"
+            r"\.\s*(?:openStream|openConnection)\s*\(|"
+            r"\b(?:java\.net\.)?(?:HttpURLConnection|HttpsURLConnection|URLConnection)\b"
         ),
-        "测试代码禁止直接打开底层网络 Socket",
+        "测试代码禁止直接打开底层网络 Socket 或 URL 网络连接",
     ),
     (
         "TEST_OUTSIDE_WRITE",
@@ -68,7 +72,6 @@ def _strip_comments_preserve_lines(text, ext):
             else:
                 out.append(line)
         return "\n".join(out)
-    # Java / Kotlin / Groovy 块注释与单行注释
     chars = list(text.replace("\r\n", "\n"))
     n = len(chars)
     i = 0

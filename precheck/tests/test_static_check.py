@@ -1,4 +1,4 @@
-"""test-static-check 单元测试：检出 Runtime.exec / ProcessBuilder / Socket / 越界写文件，忽略注释。"""
+"""test-static-check 单元测试：检出 Runtime.exec / ProcessBuilder / Socket / Java 8 URL/HttpURLConnection / 越界写文件，忽略注释。"""
 
 import io
 import json
@@ -46,11 +46,32 @@ class TestStaticCheckTests(unittest.TestCase):
                 "TEST_OUTSIDE_WRITE",
             })
 
+    def test_detects_java8_url_and_urlconnection_patterns(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_url = os.path.join(td, "BadUrlTest.java")
+            _write(bad_url, "\n".join([
+                "import java.net.HttpURLConnection;",
+                "import java.net.URL;",
+                "import java.net.URLConnection;",
+                "public class BadUrlTest {",
+                "  void a() throws Exception { new URL(\"http://LOOPBACK:8080/x\").openStream(); }",
+                "  void b() throws Exception { URLConnection c = new URL(\"http://LOOPBACK:8080/y\").openConnection(); }",
+                "  void c(HttpURLConnection conn) { conn.disconnect(); }",
+                "}",
+            ]))
+            rc, out, _ = _run_cli(["test-static-check", td, "--json"])
+            self.assertEqual(rc, 1)
+            data = json.loads(out)
+            hits = [h for h in data["hits"] if h["rule_id"] == "TEST_NETWORK_SOCKET"]
+            hit_lines = {h["line"] for h in hits}
+            self.assertTrue({5, 6, 7}.issubset(hit_lines), data)
+
     def test_clean_test_and_comments_pass(self):
         with tempfile.TemporaryDirectory() as td:
             good = os.path.join(td, "GoodTest.java")
             _write(good, "\n".join([
                 "// 注意：禁止使用 Runtime.getRuntime().exec 或 ProcessBuilder 或 new Socket()",
+                "// 同样禁止 new URL(...).openStream() 与 HttpURLConnection / URLConnection",
                 "/* Files.write(\"/etc/passwd\") 仅作文档说明 */",
                 "public class GoodTest {",
                 "  void testAdd() { int a = 1 + 1; assert a == 2; }",

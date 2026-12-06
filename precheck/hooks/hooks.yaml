@@ -6,6 +6,9 @@ hook_point: before_tool_call
 command: python -m precheck redline-guard --config precheck/hooks/hooks.yaml --audit-log precheck-redline-audit.jsonl --event-json
 audit_log: precheck-redline-audit.jsonl
 
+# 允许写入临时文件的目录（相对 workspace_root，豁免 UNDECLARED_FILE_WRITE，仍禁止 .. 与符号链接逃逸）
+allowed_temp_dir: .precheck-tmp
+
 # 受保护的已批准文件（示例，按需求替换为实际相对路径）
 approved_files:
   - specs/demo-req/req.md

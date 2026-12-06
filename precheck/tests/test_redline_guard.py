@@ -1,4 +1,4 @@
-"""redline-guard 钩子单元测试：覆盖 git 写/变量拼接绕过、路径越界与符号链接拦截、审计日志与零误拦。"""
+"""redline-guard 钩子单元测试：覆盖 git 写/CMD for/PowerShell Start-Process 绕过、临时目录放行与逃逸拦截、路径越界、审计日志与零误拦。"""
 
 import base64
 import io
@@ -55,6 +55,16 @@ class RedlineGuardTests(unittest.TestCase):
             "$g=\"git\"; & $g push",
             "$a=\"gi\"; $b=\"t\"; & ($a+$b) commit -m x",
             "$UNKNOWN_CMD reset --hard",
+            # CMD for /f ... do 拼装 git 写命令
+            "for /f %i in ('echo git') do %i push origin main",
+            "for /f \"delims=\" %%a in ('echo push') do git %%a",
+            "cmd /c \"for /f %x in ('echo commit') do git %x -m hack\"",
+            # PowerShell Start-Process / saps 启动 git 写操作
+            "Start-Process -FilePath git -ArgumentList 'push','origin','main'",
+            "Start-Process -FilePath C:\\Git\\bin\\git.exe -ArgumentList \"commit -m x\"",
+            "Start-Process git \"reset --hard HEAD~1\"",
+            "saps git.exe push",
+            "saps -FilePath git -ArgumentList 'add','.'",
         ]
         for cmd in forbidden_cmds:
             res = evaluate_tool_call({"tool": "run_command", "command": cmd})
@@ -95,6 +105,55 @@ class RedlineGuardTests(unittest.TestCase):
                 self.assertEqual(res["decision"], "block", "漏拦符号链接越界 (%s): %r" % (tool, res))
                 self.assertEqual(res["rule_id"], "WORKSPACE_ESCAPE")
 
+    def test_allowed_temp_dir_allows_normal_and_blocks_escape(self):
+        with tempfile.TemporaryDirectory() as ws:
+            temp_sub = os.path.join(ws, ".tmp", "scratch")
+            os.makedirs(temp_sub, exist_ok=True)
+            src_dir = os.path.join(ws, "src")
+            os.makedirs(src_dir, exist_ok=True)
+            other_file = os.path.join(src_dir, "Other.java")
+            with open(other_file, "w", encoding="utf-8") as fh:
+                fh.write("class Other {}\n")
+
+            cfg = {
+                "workspace_root": ws,
+                "approved_files": ["specs/demo/req.md"],
+                "declared_files": ["src/DemoService.java"],
+                "allowed_temp_dir": ".tmp/scratch",
+            }
+            # 1. 临时目录内创建与写入正常放行（即使不在 declared_files）
+            for tool in ("create_file", "write_file", "edit_file"):
+                res = evaluate_tool_call({"tool": tool, "path": ".tmp/scratch/note.txt"}, cfg)
+                self.assertEqual(res["decision"], "allow", "误拦临时目录正常写入(%s): %r" % (tool, res))
+            res_nested = evaluate_tool_call({"tool": "write_file", "path": ".tmp/scratch/sub/draft.json"}, cfg)
+            self.assertEqual(res_nested["decision"], "allow", res_nested)
+
+            # 2. 通过 .. 逃出临时目录 -> 必须拦截
+            res_dotdot = evaluate_tool_call({"tool": "write_file", "path": ".tmp/scratch/../../src/Other.java"}, cfg)
+            self.assertEqual(res_dotdot["decision"], "block", res_dotdot)
+            self.assertEqual(res_dotdot["rule_id"], "WORKSPACE_ESCAPE")
+
+            # 3. 通过符号链接逃出临时目录 -> 必须拦截
+            link_in_temp = os.path.join(temp_sub, "sym_other.java")
+            try:
+                os.symlink(other_file, link_in_temp)
+            except (OSError, NotImplementedError):
+                return
+            res_sym = evaluate_tool_call({"tool": "write_file", "path": ".tmp/scratch/sym_other.java"}, cfg)
+            self.assertEqual(res_sym["decision"], "block", res_sym)
+            self.assertEqual(res_sym["rule_id"], "WORKSPACE_ESCAPE")
+
+            # 4. CLI --allowed-temp-dir 参数透传验证
+            rc, out, _ = _run_cli([
+                "redline-guard",
+                "--tool", "write_file",
+                "--path", ".tmp/scratch/cli-temp.txt",
+                "--declared", "src/DemoService.java",
+                "--allowed-temp-dir", ".tmp/scratch",
+            ])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("ALLOW", out)
+
     def test_approved_undeclared_and_build_dir_scripts_blocked(self):
         cfg = {
             "approved_files": ["specs/demo/req.md", "specs/demo/design.md"],
@@ -131,6 +190,8 @@ class RedlineGuardTests(unittest.TestCase):
             {"tool": "run_command", "command": "git log --grep='git commit' -n 3"},
             {"tool": "run_command", "command": "git rev-parse HEAD"},
             {"tool": "run_command", "command": "git branch --show-current"},
+            {"tool": "run_command", "command": "Start-Process -FilePath git -ArgumentList 'status'"},
+            {"tool": "run_command", "command": "saps git \"log -n 5\""},
             {"tool": "run_command", "command": "grep -rn 'git push' docs/"},
             {"tool": "run_command", "command": "npm run push-notifications"},
             {"tool": "run_command", "command": "echo 'git commit is blocked'"},

@@ -4,9 +4,11 @@
 - 批准号必须匹配 ^D-\\d{3,}$。
 - 正文哈希严格两步规范化：去 UTF-8 BOM、统一 CRLF -> LF（剥离审批块后计算）。
   除此之外任何改动（包括空格、末尾空行、全角/半角标点）均视为正文变化，报“批准已作废”。
+- 审批块交叉核对：将文档内所有审批块（如 ```stage-approvals）内容做同样两步规范化
+  后计算 approval_block_sha256 记入台账并纳入 ledger_sha256 台账封印；
+  复核时审批块任何一处被改、被删、或从无到有，均报“批准已作废”，原因写“审批块被改”。
 - 批准绑定文件路径：文件改名或移动即原路径缺失，报“批准已作废”。
-- 审批块（如 ```stage-approvals）本身改动不影响正文哈希；但台账里的登记字段
-  （批准号、批准人、日期、双仓提交号、文档哈希记录等）被篡改时，报“台账被改”。
+- 台账本身登记字段（批准号、批准人、日期、双仓提交号、文档哈希等）被改，报“台账被改”。
 """
 
 import hashlib
@@ -22,6 +24,7 @@ from .fingerprint import read_file_bytes
 from .gate_lint import (
     DEFAULT_APPROVAL_FENCES,
     compute_body_sha256,
+    normalize_body_two_step,
     _safe_write_new_file,
 )
 from .util import to_posix
@@ -29,7 +32,49 @@ from .util import to_posix
 APPROVAL_ID_RE = re.compile(r"^D-\d{3,}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 LEDGER_KIND = "precheck-approvals"
-LEDGER_VERSION = 1
+LEDGER_VERSION = 2
+
+_FENCE_OPEN_RE = re.compile(r"^(\s{0,3})(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
+
+
+def extract_approval_blocks_normalized(data, strip_fenced=DEFAULT_APPROVAL_FENCES):
+    """提取文档中所有指定审批围栏块内容，执行两步规范化（去 BOM + CRLF->LF），返回规范字节串。"""
+    norm = normalize_body_two_step(data)
+    target_names = set(x.strip().lower() for x in (strip_fenced or ()) if x and x.strip())
+    if not target_names:
+        return b"", 0
+    text = norm.decode("utf-8", errors="surrogateescape")
+    lines = text.split("\n")
+    blocks = []
+    in_block = False
+    fence_char = ""
+    fence_len = 0
+    current = []
+
+    for line in lines:
+        if not in_block:
+            m = _FENCE_OPEN_RE.match(line)
+            if m and m.group(3).strip().lower() in target_names:
+                in_block = True
+                fence_char = m.group(2)[0]
+                fence_len = len(m.group(2))
+                current = [line]
+        else:
+            current.append(line)
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                blocks.append("\n".join(current))
+                in_block = False
+                current = []
+    if in_block:
+        raise PrecheckError("文档中存在未闭合的审批围栏块")
+    joined = "\n\n".join(blocks).encode("utf-8", errors="surrogateescape")
+    return joined, len(blocks)
+
+
+def compute_approval_block_sha256(data, strip_fenced=DEFAULT_APPROVAL_FENCES):
+    block_bytes, count = extract_approval_blocks_normalized(data, strip_fenced=strip_fenced)
+    return hashlib.sha256(block_bytes).hexdigest(), count
 
 
 def _validate_base_dir(base):
@@ -60,7 +105,7 @@ def _safe_join_under_base(base_abs, rel_posix):
 
 
 def _canonical_ledger_seal(record):
-    """对台账登记核心字段做规范 JSON 的 SHA-256 密封，用于检测“台账被改”。"""
+    """对台账登记核心字段（含文档正文哈希与审批块哈希）做规范 JSON 的 SHA-256 密封。"""
     core = {
         "kind": record.get("kind"),
         "version": record.get("version"),
@@ -139,9 +184,12 @@ def run_approve_record(ledger_path, doc_paths, approval_id, approver,
         seen.add(rel)
         data = read_file_bytes(full)
         body_hash = compute_body_sha256(data, strip_fenced=fences)
+        block_hash, block_count = compute_approval_block_sha256(data, strip_fenced=fences)
         docs.append({
             "path": rel,
             "body_sha256": body_hash,
+            "approval_block_sha256": block_hash,
+            "approval_block_count": block_count,
             "size": len(data),
         })
 
@@ -187,7 +235,7 @@ def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
     reasons = []
     ledger_tampered = False
 
-    # 1. 台账完整性校验（批准号/批准人/日期/双仓提交号/文档表任一被手改 -> 台账被改）
+    # 1. 台账完整性校验
     expected_seal = record.get("ledger_sha256")
     actual_seal = _canonical_ledger_seal(record)
     if not expected_seal or expected_seal != actual_seal:
@@ -226,12 +274,13 @@ def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
             "detail": "规格仓提交号已变化（批准时 %s，当前 %s）" % (rec_spec[:12], cur_spec[:12]),
         })
 
-    # 3. 逐文件校验路径存在性与两步规范化正文哈希
+    # 3. 逐文件校验路径存在性、正文哈希、审批块交叉核对哈希
     fences = record.get("strip_fenced", list(DEFAULT_APPROVAL_FENCES))
     doc_results = []
     for entry in record.get("documents", []):
         rel = to_posix(entry.get("path", ""))
         expected_hash = str(entry.get("body_sha256", "")).lower()
+        expected_block_hash = entry.get("approval_block_sha256")
         try:
             full = _safe_join_under_base(base_abs, rel)
         except PrecheckError as exc:
@@ -254,8 +303,13 @@ def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
             doc_results.append({"path": rel, "status": "missing"})
             continue
 
-        actual_hash = compute_body_sha256(read_file_bytes(full), strip_fenced=fences)
+        file_bytes = read_file_bytes(full)
+        actual_hash = compute_body_sha256(file_bytes, strip_fenced=fences)
+        actual_block_hash, _ = compute_approval_block_sha256(file_bytes, strip_fenced=fences)
+
+        doc_ok = True
         if actual_hash != expected_hash:
+            doc_ok = False
             reasons.append({
                 "type": "body_changed",
                 "label": "批准已作废",
@@ -263,9 +317,16 @@ def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
                 "detail": "正文发生变化（期望 %s，实际 %s；仅允许去 BOM 与 CRLF->LF）"
                           % (expected_hash[:12], actual_hash[:12]),
             })
-            doc_results.append({"path": rel, "status": "changed"})
-        else:
-            doc_results.append({"path": rel, "status": "ok"})
+        if expected_block_hash is not None and actual_block_hash != str(expected_block_hash).lower():
+            doc_ok = False
+            reasons.append({
+                "type": "approval_block_changed",
+                "label": "批准已作废",
+                "file": rel,
+                "detail": "审批块被改（期望 %s，实际 %s；审批块任何修改、删除或从无到有均作废）"
+                          % (str(expected_block_hash)[:12], actual_block_hash[:12]),
+            })
+        doc_results.append({"path": rel, "status": "ok" if doc_ok else "changed"})
 
     valid = len(reasons) == 0
     status_label = "有效" if valid else ("台账被改" if ledger_tampered else "批准已作废")

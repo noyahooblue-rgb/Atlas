@@ -1,12 +1,13 @@
 """sanitize：外带材料可配置脱敏扫描器（纯只读）。
 
 检测类别（覆盖红线）：
-  IP_ADDR           IPv4 / IPv6 地址（允许 LOOPBACK 占位字）
-  URL               http/https/ftp/ssh/git/ws/jdbc/file/s3/www 等链接
+  IP_ADDR           IPv4 / IPv6 地址（允许 LOOPBACK 占位字，支持与中文直接粘连）
+  URL               http/https/ftp/ssh/git/ws/jdbc/file/s3/www 等链接（支持与中文粘连及 JSON \\/）
   HOSTNAME          内部或外部域名/主机名及显式 host= 声明（排除常见文件名与 Java 包名）
   EMAIL             邮箱地址
   ACCOUNT           显式标注的账号/用户名/工号/员工号/staff id（支持可配置正则）
-  SECRET_TOKEN      密码/口令/密钥/captchaKey/Authorization Bearer/含敏感词变量赋值及凭证特征
+  SECRET_TOKEN      密码/口令/密钥/凭据/captchaKey/Authorization Bearer/无赋值号自由文本密钥/
+                    前缀式密钥值及按 . _ - 驼峰切词命中凭据词的键名赋值
   REAL_NAME         角色词+中文人名、英文角色词+双首字母大写人名，以及手机号、身份证号
   USER_PATH         含本机用户名的 Windows/Linux/macOS 路径（未替换为 <HOME>）
   CODE_RAW_BLOCK    外带材料中的源码围栏块（允许 file:line 形式引用）
@@ -14,14 +15,18 @@
 
 扫描前还原通道（命中均报原文件 file:line 并标出还原方式）：
   raw               原始文本
+  zero_width        剥离零宽字符（U+200B/200C/200D/2060/FEFF）
   nfkc              Unicode NFKC 归一化（全角转半角等）
+  html_entity       HTML 实体还原（&#x..; / &#..; / &amp; 等）
+  json_slash        JSON 转义斜杠 \\/ 还原为 /
   unicode_escape    \\uXXXX / \\xXX 转义还原
   url_decode        URL 百分号编码解码（最多 2 轮）
-  base64_decode     疑似 Base64 片段解码
+  base64_decode     疑似 Base64 片段解码（含 URL 安全字母表 - _、无补位 =、最短阈值 12 字符）
   line_join         相邻行拼接（检测被换行拆断的敏感项，仅报跨行边界命中）
 """
 
 import base64
+import html
 import json
 import os
 import re
@@ -30,6 +35,12 @@ from urllib.parse import unquote
 
 from .errors import PrecheckError
 from .util import to_posix
+
+# 最短 Base64 片段解码阈值（字符数，解码后 >= 8 字节），与 precheck/README.md 一致
+MIN_BASE64_TOKEN_LEN = 12
+
+ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+HTML_ENTITY_RE = re.compile(r"&(?:#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|sol|colon|equals|commat|period);")
 
 IPV4_RE = re.compile(
     r"(?<![A-Za-z0-9_.])"
@@ -49,10 +60,11 @@ IPV6_RE = re.compile(
     r")(?![A-Za-z0-9:])"
 )
 
+# 使用 ASCII 边界并在遇到中文字符时停止，确保与中文直接粘连也能精确命中
 URL_RE = re.compile(
-    r"\b(?:https?|ftps?|ssh|git|wss?|s3|file|ldap|ldaps|smb|rdp|telnet)://[^\s<>\"'`)]+|"
-    r"\bjdbc:[a-z0-9_+.-]+://[^\s<>\"'`)]+|"
-    r"\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+\b",
+    r"(?<![A-Za-z0-9_])(?:https?|ftps?|ssh|git|wss?|s3|file|ldap|ldaps|smb|rdp|telnet)://[^\s<>\"'`)\u4e00-\u9fff\uff00-\uffef]+|"
+    r"(?<![A-Za-z0-9_])jdbc:[a-z0-9_+.-]+://[^\s<>\"'`)\u4e00-\u9fff\uff00-\uffef]+|"
+    r"(?<![A-Za-z0-9_])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 
@@ -63,62 +75,107 @@ EMAIL_RE = re.compile(
 HOSTNAME_FQDN_RE = re.compile(
     r"(?<![A-Za-z0-9_./@-])"
     r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
-    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+"
+    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"
     r"\.(?:internal|corp|local|lan|intranet|intra|bank|com|cn|net|org|io|dev|gov|edu|cloud|svc|cluster|biz|info|co|uk|sg|hk)"
     r"(?![A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 LABELED_HOST_RE = re.compile(
-    r"(?i)(?:\b(?:hostname|host_name|server_host|db_host|mq_host|proxy_host)\b|主机名|服务器地址)\s*[:=：]\s*[\"']?([A-Za-z0-9][A-Za-z0-9._-]{2,})[\"']?"
+    r"(?i)(?:(?<![A-Za-z0-9_])(?:hostname|host_name|server_host|db_host|mq_host|proxy_host)(?![A-Za-z0-9_])|主机名|服务器地址)\s*[:=：]\s*[\"']?([A-Za-z0-9][A-Za-z0-9._-]{2,})[\"']?"
 )
 
-# 含敏感关键词的变量名赋值（子串匹配：db_password / access_token / captchaKey / myApiKey / redisPwd 等）
-SECRET_KEY_ASSIGN_RE = re.compile(
-    r"(?i)"
-    r"(?:[\"']?("
-    r"[A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|captcha[_-]?(?:key|secret|token|salt|sign)?|verify[_-]?code[_-]?key|kaptcha[_-]?key|otp[_-]?secret|totp[_-]?secret|signing[_-]?key|encrypt(?:ion)?[_-]?key)[A-Za-z0-9_.-]*"
-    r")[\"']?|"
-    r"(?:密码|口令|密钥|验证码密钥|动态口令密钥|令牌))"
-    r"\s*[:=：]\s*[\"']?([^\s\"'<>`,;)}\]]{3,})[\"']?"
+# 通用键值赋值（键名按 . _ - 驼峰切词判断是否为密码/凭据键）
+GENERIC_KEY_ASSIGN_RE = re.compile(
+    r"([\"']?)([A-Za-z][A-Za-z0-9_.-]{1,64})\1\s*[:=：]\s*[\"']?([^\s\"'<>`,;)}\]\u4e00-\u9fff\uff00-\uffef]{3,})[\"']?"
 )
-
-# XML 标签形式的敏感键（如 <captchaKey>xxx</captchaKey> / <password>xxx</password>）
+CN_SECRET_ASSIGN_RE = re.compile(
+    r"(?:密码|口令|密钥|验证码密钥|动态口令密钥|令牌|凭据)\s*[:=：]\s*[\"']?([^\s\"'<>`,;)}\]\uff00-\uffef]{3,})[\"']?"
+)
 SECRET_XML_RE = re.compile(
-    r"(?i)<([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|captcha[_-]?key)[A-Za-z0-9_.-]*)>"
-    r"\s*([^<\s]{3,})\s*</\1>"
+    r"<([A-Za-z][A-Za-z0-9_.-]{1,64})>\s*([^<\s]{3,})\s*</\1>"
 )
 
-# 非敏感的元数据/统计/配置后缀（防止 token_count=12、password_policy=strict 误报）
-NON_SECRET_KEY_SUFFIX_RE = re.compile(
-    r"(?i)(?:_|-)?(?:count|len|length|size|limit|max|min|timeout|ttl|expire|expires|expiry|retry|retries|enabled|enable|disabled|flag|policy|type|alg|algorithm|header|field|name|column|path|file|dir|url|uri|endpoint|format|regex|pattern|rule|rules|mode|level|version|check|checker|validator|scanner|status|state|hint|label|desc|description)$"
+# 切词后命中的敏感词段与相邻双词段
+SECRET_KEY_SINGLE_TOKENS = {
+    "password", "passwd", "pwd", "pass", "passphrase",
+    "secret", "secrets", "token", "tokens",
+    "credential", "credentials", "cred", "creds",
+    "apikey", "accesskey", "privatekey", "captchakey",
+    "keystore", "truststore",
+}
+SECRET_KEY_BIGRAMS = {
+    ("pass", "word"),
+    ("api", "key"),
+    ("access", "key"),
+    ("private", "key"),
+    ("secret", "key"),
+    ("captcha", "key"),
+    ("captcha", "secret"),
+    ("captcha", "token"),
+    ("captcha", "salt"),
+    ("captcha", "sign"),
+    ("verify", "key"),
+    ("kaptcha", "key"),
+    ("signing", "key"),
+    ("encrypt", "key"),
+    ("encryption", "key"),
+    ("aes", "key"),
+    ("des", "key"),
+    ("hmac", "key"),
+    ("otp", "secret"),
+    ("totp", "secret"),
+    ("client", "secret"),
+    ("auth", "token"),
+    ("access", "token"),
+    ("refresh", "token"),
+    ("session", "token"),
+}
+NON_SECRET_SUFFIX_TOKENS = {
+    "count", "len", "length", "size", "limit", "max", "min",
+    "timeout", "ttl", "expire", "expires", "expiry", "retry", "retries",
+    "enabled", "enable", "disabled", "flag", "policy", "type", "alg", "algorithm",
+    "header", "field", "name", "column", "path", "file", "dir", "url", "uri",
+    "endpoint", "format", "regex", "pattern", "rule", "rules", "mode", "level",
+    "version", "check", "checker", "validator", "scanner", "status", "state",
+    "hint", "label", "desc", "description", "rate", "ratio",
+}
+
+# 无赋值号的自由文本密钥（中文 / 英文）
+FREE_TEXT_SECRET_CN_RE = re.compile(
+    r"(?:会话令牌|访问令牌|刷新令牌|认证令牌|接口密钥|验证码密钥|动态口令密钥|私钥|口令|密码|密钥|令牌|凭据)"
+    r"\s+[\"'`]?([A-Za-z0-9._~+/=-]{6,})[\"'`]?"
+)
+FREE_TEXT_SECRET_EN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:session[\s_-]?token|access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|"
+    r"api[\s_-]?key|secret[\s_-]?key|private[\s_-]?key|captcha[\s_-]?key|credential|password|passwd|secret|token)"
+    r"\s+[\"'`]?([A-Za-z0-9._~+/=-]{6,})[\"'`]?"
 )
 
 AUTH_HEADER_RE = re.compile(
-    r"(?i)\bAuthorization\s*[:=]\s*[\"']?(?:Bearer|Basic|Token|ApiKey|Digest)\s+([^\s\"'<>]{3,})[\"']?"
+    r"(?i)(?<![A-Za-z0-9_])Authorization\s*[:=]\s*[\"']?(?:Bearer|Basic|Token|ApiKey|Digest)\s+([^\s\"'<>]{3,})[\"']?"
 )
-
 BEARER_STANDALONE_RE = re.compile(
-    r"(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{6,})\b"
+    r"(?i)(?<![A-Za-z0-9_])(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{6,})(?![A-Za-z0-9._~+/=-])"
 )
 
+# 常见前缀式密钥值（不依赖前面是否有空格或赋值号，允许紧贴中文/引号）
 TOKEN_PATTERN_RE = re.compile(
-    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|"
-    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
-    r"\bsk-[A-Za-z0-9_-]{16,}\b|"
-    r"\bAIza[0-9A-Za-z_-]{20,}\b|"
-    r"\bAKIA[0-9A-Z]{16}\b|"
-    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|"
-    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|"
+    r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{12,}(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])|"
+    r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}(?![A-Za-z0-9_-])|"
+    r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{8,}(?![A-Za-z0-9-])|"
+    r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])|"
     r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
 
 LABELED_NAME_CN_RE = re.compile(
-    r"(?:真实姓名|姓名|联系人|负责人|经办人|对接人|审批人姓名|审批人|复核人|提交人姓名|提交人|起草人|值班人|签字|签署人|(?i:\b(?:owner|contact|assignee|author|reviewer|maintainer)\b))"
+    r"(?:真实姓名|姓名|联系人|负责人|经办人|对接人|审批人姓名|审批人|复核人|提交人姓名|提交人|起草人|值班人|签字|签署人|(?i:(?<![A-Za-z0-9_])(?:owner|contact|assignee|author|reviewer|maintainer)(?![A-Za-z0-9_])))"
     r"\s*(?:[:=：为是]|\s)\s*[\"']?([\u4e00-\u9fff]{2,4})(?![\u4e00-\u9fff])"
 )
-# 英文角色词忽略大小写，但人名部分严格要求首字母大写的两个词
 LABELED_NAME_EN_RE = re.compile(
-    r"(?i:\b(?:owner|contact|contact[\s_-]?person|assignee|author|reviewer|maintainer|manager|lead|real[\s_-]?name|full[\s_-]?name|contact[\s_-]?name|handled[\s_-]?by|created[\s_-]?by|approved[\s_-]?by)\b)"
+    r"(?i:(?<![A-Za-z0-9_])(?:owner|contact|contact[\s_-]?person|assignee|author|reviewer|maintainer|manager|lead|real[\s_-]?name|full[\s_-]?name|contact[\s_-]?name|handled[\s_-]?by|created[\s_-]?by|approved[\s_-]?by)(?![A-Za-z0-9_]))"
     r"\s*(?:[:=：]|\s)\s*[\"']?([A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20})[\"']?"
 )
 NON_NAME_EN_PAIRS = {
@@ -132,10 +189,10 @@ CN_ID_CARD_RE = re.compile(
 )
 
 WIN_USER_PATH_RE = re.compile(
-    r"(?i)[A-Za-z]:[\\/]Users[\\/](?!<HOME>(?:[\\/]|$)|Public(?:[\\/]|$)|Default(?:[\\/]|$))([^\\/\s\"'`]+)"
+    r"(?i)[A-Za-z]:[\\/]Users[\\/](?!<HOME>(?:[\\/]|$)|Public(?:[\\/]|$)|Default(?:[\\/]|$))([^\\/\s\"'`\u4e00-\u9fff]+)"
 )
 UNIX_USER_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/(?:home|Users)/(?!<HOME>(?:/|$)|runner(?:/|$)|ubuntu(?:/|$))([^/\s\"'`]+)"
+    r"(?<![A-Za-z0-9_])/(?:home|Users)/(?!<HOME>(?:/|$)|runner(?:/|$)|ubuntu(?:/|$))([^/\s\"'`\u4e00-\u9fff]+)"
 )
 
 FENCE_OPEN_RE = re.compile(r"^\s{0,3}`{3,}\s*([A-Za-z0-9_+-]*)")
@@ -143,18 +200,24 @@ FENCE_OPEN_RE = re.compile(r"^\s{0,3}`{3,}\s*([A-Za-z0-9_+-]*)")
 # 还原辅助正则
 UNICODE_ESCAPE_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2})")
 URL_PERCENT_RE = re.compile(r"%[0-9a-fA-F]{2}")
-BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_-]{16,}={0,2})(?![A-Za-z0-9+/_=-])")
+# 允许出现在引号、JSON 值、key=val、中文旁边等上下文中的 Base64 片段（含 URL-safe - _ 与无补位 =）
+BASE64_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9+_])([A-Za-z0-9+/_-]{%d,}={0,2})(?![A-Za-z0-9+/_-])" % MIN_BASE64_TOKEN_LEN
+)
 PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 DEFAULT_STAFF_ID_PATTERNS = [
     r"(?:工号|员工号|员工编号|人员编号|职员号|柜员号|操作员号|操作员|账号|用户名|登录名|登录账号)\s*(?:[:=：#为是]|\s)\s*[\"']?([A-Za-z0-9._-]{3,24})[\"']?",
-    r"(?i)\b(?:staff[\s_-]?id|emp(?:loyee)?[\s_-]?(?:id|no|num|code)|worker[\s_-]?id|badge[\s_-]?(?:id|no)|user[\s_-]?id|login[\s_-]?id|account(?:[\s_-]?(?:id|no|name))?|username|user_name)\b\s*(?:[:=：#]|\s)\s*[\"']?([A-Za-z0-9._-]{3,24})[\"']?",
+    r"(?i)(?<![A-Za-z0-9_])(?:staff[\s_-]?id|emp(?:loyee)?[\s_-]?(?:id|no|num|code)|worker[\s_-]?id|badge[\s_-]?(?:id|no)|user[\s_-]?id|login[\s_-]?id|account(?:[\s_-]?(?:id|no|name))?|username|user_name)(?![A-Za-z0-9_])\s*(?:[:=：#]|\s)\s*[\"']?([A-Za-z0-9._-]{3,24})[\"']?",
 ]
 
 TRANSFORM_LABELS = {
     "raw": "",
+    "zero_width": "经零宽字符剥离还原命中",
     "nfkc": "经 NFKC 归一化还原命中",
+    "html_entity": "经 HTML 实体还原命中",
+    "json_slash": "经 JSON 转义斜杠还原命中",
     "unicode_escape": "经 \\uXXXX 转义还原命中",
     "url_decode": "经 URL 百分号解码还原命中",
     "base64_decode": "经 Base64 解码还原命中",
@@ -190,6 +253,51 @@ def _is_placeholder(val, allowed_upper):
     return v.upper() in allowed_upper
 
 
+def _split_key_tokens(key_name):
+    """按 . _ - 和驼峰边界切分键名，返回小写词段列表。"""
+    parts = re.split(r"[._-]+", key_name.strip().strip("\"'"))
+    tokens = []
+    for p in parts:
+        if not p:
+            continue
+        sub = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", p).split()
+        for t in sub:
+            if t:
+                tokens.append(t.lower())
+    return tokens
+
+
+def _is_secret_key_name(key_name, val):
+    """判断切词后的键名是否属于密码/凭据/密钥类，同时排除元数据配置与测试统计项。"""
+    tokens = _split_key_tokens(key_name)
+    if not tokens:
+        return False
+    # 末尾为统计/策略/长度等元数据词（如 token_count、password_min_length、secret_mode）直接排除
+    if len(tokens) >= 2 and tokens[-1] in NON_SECRET_SUFFIX_TOKENS:
+        return False
+    # 单键 pass: 87/87 或 pass: 100% 或 pass: true 等统计/状态词不误报
+    if tokens == ["pass"] and re.match(r"^(?:\d+(?:/\d+|%)?|true|false|ok|yes|no)$", val.strip(), re.IGNORECASE):
+        return False
+    for t in tokens:
+        if t in SECRET_KEY_SINGLE_TOKENS:
+            return True
+    for i in range(len(tokens) - 1):
+        if (tokens[i], tokens[i + 1]) in SECRET_KEY_BIGRAMS:
+            return True
+    return False
+
+
+def _looks_like_free_text_secret_val(val):
+    """用于无赋值号的英文自由文本密钥判定：避免 'token count'、'password policy' 误报。"""
+    v = val.strip().strip("\"'`")
+    if len(v) < 6:
+        return False
+    # 纯小写或首字母大写普通英文词（无数字、无符号）视为普通描述词而非密钥值
+    if v.isalpha() and (v.islower() or v.istitle()):
+        return False
+    return True
+
+
 def _decode_unicode_escapes(s):
     def _repl(m):
         tok = m.group(0)
@@ -211,37 +319,59 @@ def _decode_url_percent(s):
     return cur
 
 
-def _extract_base64_decoded_chunks(s):
-    """从单行中提取疑似 Base64 片段并尝试解码为可打印 UTF-8 文本。"""
-    decoded_list = []
-    for m in BASE64_CANDIDATE_RE.finditer(s):
-        cand = m.group(1)
-        if len(cand) < 16 or len(cand) > 4096:
-            continue
-        # 跳过纯 hex（git hash / sha256 / md5）与 UUID
-        if PURE_HEX_RE.match(cand) or UUID_RE.match(cand):
-            continue
-        # 跳过纯小写/纯大写英文单词（无数字/符号且无混合大小写且无 =）
-        if cand.isalpha() and (cand.islower() or cand.isupper()):
-            continue
-        padded = cand + ("=" * ((4 - len(cand) % 4) % 4))
-        raw_bytes = None
-        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-            try:
-                raw_bytes = decoder(padded.encode("ascii"))
-                break
-            except Exception:
-                continue
-        if not raw_bytes or len(raw_bytes) < 6:
-            continue
+def _try_decode_b64_token(cand):
+    if len(cand) < MIN_BASE64_TOKEN_LEN or len(cand) > 4096:
+        return None
+    if PURE_HEX_RE.match(cand) or UUID_RE.match(cand):
+        return None
+    if cand.isalpha() and (cand.islower() or cand.isupper()):
+        return None
+    # 必须是合法长度余数（Base64 有效长度 % 4 != 1）
+    stripped = cand.rstrip("=")
+    if len(stripped) < MIN_BASE64_TOKEN_LEN or len(stripped) % 4 == 1:
+        return None
+    padded = stripped + ("=" * ((4 - len(stripped) % 4) % 4))
+    decoders = (base64.urlsafe_b64decode, base64.b64decode) if ("-" in padded or "_" in padded) else (base64.b64decode, base64.urlsafe_b64decode)
+    raw_bytes = None
+    for dec in decoders:
         try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
+            raw_bytes = dec(padded.encode("ascii"))
+            break
+        except Exception:
             continue
-        printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
-        if printable / max(len(text), 1) < 0.88:
-            continue
-        decoded_list.append(text)
+    if not raw_bytes or len(raw_bytes) < 8:
+        return None
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    if printable / max(len(text), 1) < 0.90:
+        return None
+    return text
+
+
+def _extract_base64_decoded_chunks(s):
+    """从单行中提取疑似 Base64 片段（含 URL-safe 与无 = 补位及嵌在更长串里的段）并解码。"""
+    decoded_list = []
+    seen_cands = set()
+
+    def _collect(cand):
+        if cand in seen_cands:
+            return
+        seen_cands.add(cand)
+        res = _try_decode_b64_token(cand)
+        if res is not None:
+            decoded_list.append(res)
+
+    for m in BASE64_CANDIDATE_RE.finditer(s):
+        whole = m.group(1)
+        _collect(whole)
+        # 若嵌在带 / 或 - 的更长串里（如 prefix/BASE64 或 prefix-BASE64），拆子段再试
+        if "/" in whole or "-" in whole:
+            for sub in re.split(r"[/]", whole):
+                if len(sub) >= MIN_BASE64_TOKEN_LEN:
+                    _collect(sub)
     return decoded_list
 
 
@@ -253,11 +383,7 @@ def _scan_single_string(
     cfg_compiled,
     span_boundary=None,
 ):
-    """在单段文本上执行所有内容类规则扫描。
-
-    若 span_boundary=(b_start, b_end) 非空，则只接受跨越或触及拼接边界的命中，
-    避免相邻行拼接重复报或误报。
-    """
+    """在单段文本上执行所有内容类规则扫描。"""
     hits = []
     allowed_placeholders = cfg_compiled["allowed_placeholders"]
     allowed_roles = cfg_compiled["allowed_roles"]
@@ -350,11 +476,11 @@ def _scan_single_string(
         if acc_hit:
             break
 
-    # 6. Secrets / Tokens / Authorization Bearer / CaptchaKey / 变量赋值
+    # 6. Secrets / Tokens / Credentials / Free-text secrets
     secret_hit = False
     for m in TOKEN_PATTERN_RE.finditer(line):
         if _crosses(m):
-            _emit("SECRET_TOKEN", "检测到令牌/密钥/私钥凭证特征")
+            _emit("SECRET_TOKEN", "检测到前缀式密钥/令牌/私钥凭证特征")
             secret_hit = True
             break
     if not secret_hit:
@@ -371,20 +497,38 @@ def _scan_single_string(
                 break
     if not secret_hit:
         for m in SECRET_XML_RE.finditer(line):
-            if _crosses(m) and not _is_placeholder(m.group(2), allowed_placeholders):
-                _emit("SECRET_TOKEN", "检测到 XML 敏感密钥/口令配置")
+            if _crosses(m) and _is_secret_key_name(m.group(1), m.group(2)) and not _is_placeholder(m.group(2), allowed_placeholders):
+                _emit("SECRET_TOKEN", "检测到 XML 敏感密钥/凭据配置")
                 secret_hit = True
                 break
     if not secret_hit:
-        for m in SECRET_KEY_ASSIGN_RE.finditer(line):
+        for m in CN_SECRET_ASSIGN_RE.finditer(line):
+            if _crosses(m) and not _is_placeholder(m.group(1), allowed_placeholders):
+                _emit("SECRET_TOKEN", "检测到中文敏感密码/密钥/令牌赋值")
+                secret_hit = True
+                break
+    if not secret_hit:
+        for m in GENERIC_KEY_ASSIGN_RE.finditer(line):
             if not _crosses(m):
                 continue
-            key_name = m.group(1) or ""
-            val = m.group(2)
-            if key_name and NON_SECRET_KEY_SUFFIX_RE.search(key_name):
-                continue
-            if not _is_placeholder(val, allowed_placeholders):
-                _emit("SECRET_TOKEN", "检测到密码/密钥/captchaKey/令牌赋值")
+            key_name = m.group(2)
+            val = m.group(3)
+            if _is_secret_key_name(key_name, val) and not _is_placeholder(val, allowed_placeholders):
+                _emit("SECRET_TOKEN", "检测到密码/凭据/密钥/captchaKey/令牌赋值")
+                secret_hit = True
+                break
+    if not secret_hit:
+        for m in FREE_TEXT_SECRET_CN_RE.finditer(line):
+            val = m.group(1)
+            if _crosses(m) and not _is_placeholder(val, allowed_placeholders):
+                _emit("SECRET_TOKEN", "检测到无赋值号的自由文本密钥/令牌")
+                secret_hit = True
+                break
+    if not secret_hit:
+        for m in FREE_TEXT_SECRET_EN_RE.finditer(line):
+            val = m.group(1)
+            if _crosses(m) and _looks_like_free_text_secret_val(val) and not _is_placeholder(val, allowed_placeholders):
+                _emit("SECRET_TOKEN", "检测到无赋值号的自由文本密钥/令牌")
                 secret_hit = True
                 break
 
@@ -466,7 +610,7 @@ def scan_text(text, rel_path, rules=None):
     compiled = _compile_cfg(cfg)
 
     hits = []
-    seen = set()  # (line, rule_id) 去重，保留首个命中通道（优先 raw）
+    seen = set()
 
     def _add_hits(new_hits):
         for h in new_hits:
@@ -479,7 +623,6 @@ def scan_text(text, rel_path, rules=None):
     in_fence = False
 
     for lineno, line in enumerate(lines, 1):
-        # 围栏代码块检测
         fm = FENCE_OPEN_RE.match(line)
         if fm:
             lang = fm.group(1).strip().lower()
@@ -500,40 +643,57 @@ def scan_text(text, rel_path, rules=None):
         # 通道 1：原始行
         _add_hits(_scan_single_string(line, rel_path, lineno, "raw", compiled))
 
-        # 通道 2：NFKC 归一化（全角转半角等）
-        nfkc_line = unicodedata.normalize("NFKC", line)
-        if nfkc_line != line:
+        # 通道 2：剥离零宽字符（U+200B/200C/200D/2060/FEFF）
+        zw_line = ZERO_WIDTH_RE.sub("", line)
+        if zw_line != line:
+            _add_hits(_scan_single_string(zw_line, rel_path, lineno, "zero_width", compiled))
+
+        # 通道 3：NFKC 归一化（全角转半角等）
+        nfkc_line = unicodedata.normalize("NFKC", zw_line)
+        if nfkc_line != zw_line:
             _add_hits(_scan_single_string(nfkc_line, rel_path, lineno, "nfkc", compiled))
 
         base_line = nfkc_line
 
-        # 通道 3：\uXXXX / \xXX 转义还原
+        # 通道 4：HTML 实体还原（&#x..; / &#..; / &amp; 等）
+        if HTML_ENTITY_RE.search(base_line):
+            h_unesc = unicodedata.normalize("NFKC", html.unescape(base_line))
+            if h_unesc != base_line:
+                _add_hits(_scan_single_string(h_unesc, rel_path, lineno, "html_entity", compiled))
+                base_line = h_unesc
+
+        # 通道 5：JSON 转义斜杠 \/ 还原
+        if r"\/" in base_line:
+            js_line = base_line.replace(r"\/", "/")
+            _add_hits(_scan_single_string(js_line, rel_path, lineno, "json_slash", compiled))
+            base_line = js_line
+
+        # 通道 6：\uXXXX / \xXX 转义还原
         if UNICODE_ESCAPE_RE.search(base_line):
             unesc = unicodedata.normalize("NFKC", _decode_unicode_escapes(base_line))
             if unesc != base_line:
                 _add_hits(_scan_single_string(unesc, rel_path, lineno, "unicode_escape", compiled))
 
-        # 通道 4：URL 百分号解码
+        # 通道 7：URL 百分号解码
         if URL_PERCENT_RE.search(base_line):
             udec = unicodedata.normalize("NFKC", _decode_url_percent(base_line))
             if udec != base_line:
                 _add_hits(_scan_single_string(udec, rel_path, lineno, "url_decode", compiled))
 
-        # 通道 5：Base64 片段解码
+        # 通道 8：Base64 片段解码（含 URL-safe 与无补位 =）
         for b64_text in _extract_base64_decoded_chunks(base_line):
-            b64_norm = unicodedata.normalize("NFKC", b64_text)
+            b64_norm = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", b64_text))
             for sub in b64_norm.replace("\r\n", "\n").split("\n"):
                 if sub.strip():
                     _add_hits(_scan_single_string(sub, rel_path, lineno, "base64_decode", compiled))
 
-    # 通道 6：相邻行拼接（检测被换行拆断的敏感项，报起始行号，仅接受跨越行边界的命中）
+    # 通道 9：相邻行拼接（检测被换行拆断的敏感项，报起始行号，仅接受跨越行边界的命中）
     for idx in range(len(lines) - 1):
         lineno = idx + 1
-        left = unicodedata.normalize("NFKC", lines[idx]).rstrip()
-        right = unicodedata.normalize("NFKC", lines[idx + 1]).lstrip()
+        left = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", lines[idx])).rstrip()
+        right = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", lines[idx + 1])).lstrip()
         if not left or not right:
             continue
-        # 若行尾有续行符 \，先剥离再拼
         left_clean = left[:-1].rstrip() if left.endswith("\\") else left
         joined_direct = left_clean + right
         _add_hits(
@@ -546,10 +706,9 @@ def scan_text(text, rel_path, rules=None):
                 span_boundary=len(left_clean),
             )
         )
-        # 同时尝试去空白后做 base64 解码（防多行折断的 base64）
-        if len(joined_direct) >= 16:
+        if len(joined_direct) >= MIN_BASE64_TOKEN_LEN:
             for b64_text in _extract_base64_decoded_chunks(joined_direct):
-                b64_norm = unicodedata.normalize("NFKC", b64_text)
+                b64_norm = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", b64_text))
                 for sub in b64_norm.replace("\r\n", "\n").split("\n"):
                     if sub.strip():
                         _add_hits(_scan_single_string(sub, rel_path, lineno, "base64_decode", compiled))

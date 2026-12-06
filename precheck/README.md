@@ -233,6 +233,7 @@ python -m precheck approve-record approvals.json --doc req.md --approval-id D-10
 python -m precheck approve-verify approvals.json --base specs/demo --code-commit <SHA> --spec-commit <SHA>
 ```
 - 正文哈希严格采用两步规范化：去 UTF-8 BOM、统一 CRLF → LF（剥离审批块后计算）；空格、标点等任何实质改动或文件改名/移动均报“批准已作废”。
+- 审批块交叉核对：在保持正文哈希剥离审批块的同时，台账还会单独记录文档审批块（`stage-approvals`）经去 BOM 与 CRLF → LF 规范化后的 `approval_block_sha256` 并封入台账防篡改哈希 `ledger_sha256`；私自修改、删除或从无到有新增审批块（无论改范围、批准人、日期还是批准号）均报“批准已作废（审批块被改）”，仅 BOM/CRLF 变化仍通过。
 - 修改台账中的批准号、批准人、日期或哈希字段会报“台账被改”。
 
 ### relay pack / relay unpack（一键往返、脱敏检查与一屏决策卡）
@@ -240,7 +241,8 @@ python -m precheck approve-verify approvals.json --base specs/demo --code-commit
 python -m precheck relay pack outbox -o bundle.zip --card-out decision-card.md
 python -m precheck relay unpack bundle.zip -o inbox
 ```
-- 打包前按 `precheck/rules/default_redline_rules.json`（可用 `--rules` 替换）扫描 IP、主机名、URL、账号、密码、真实姓名、验证码密钥、令牌、源码块及未替换为 `<HOME>` 的用户路径；命中即拒绝打包并报 `file:line`。
+- 打包前按 `precheck/rules/default_redline_rules.json`（可用 `--rules` 替换）扫描 IP、主机名、URL、账号、密码/凭证键名（支持 `.` / `_` / `-` / 驼峰拆词）、无分隔符自由文本口令与前缀令牌、中文直连 URL/IP/主机名、真实姓名、验证码密钥、源码块及未替换为 `<HOME>` 的用户路径；命中即拒绝打包并报 `file:line`。
+- 多通道还原：除 NFKC 全角转半角、相邻行拼接、URL 百分号解码、`\uXXXX` 转义还原外，还会去除零宽字符（`U+200B`/`U+200C`/`U+200D`/`U+2060`/`U+FEFF`）、还原 HTML 实体（`&#x..;` / `&#..;` / `&amp;` 等）、还原 JSON 转义斜杠 `\/`，并解码标准与 URL-safe（含 `-`/`_`、无 `=` 补位、嵌在引号或更长字符串内）的 Base64 片段。**Base64 最小解码长度阈值**：编码串长度 `>= 12` 字符且解码后字节长度 `>= 8` 字节（兼顾短令牌检出与常规英文/中文文本零误报）。
 
 ### whitelist-check / receipt-check / skill-backup / skill-restore
 ```bat
@@ -256,4 +258,6 @@ python -m precheck skill-restore backup.zip --manifest backup.json --target rest
 python -m precheck redline-guard --config precheck/hooks/hooks.yaml --audit-log audit.jsonl --tool run_command --command "git status"
 python -m precheck test-static-check src/test
 ```
-- `precheck/hooks/hooks.yaml` 提供全局 `before_tool_call` 阻塞钩子示例，不占用也不修改 git 全局 `core.hooksPath`，无需管理员权限。
+- `precheck/hooks/hooks.yaml` 提供全局 `before_tool_call` 阻塞钩子示例，不占用也不修改 git 全局 `core.hooksPath`，无需管理员权限；拦截覆盖 CMD `for /f ... do` 拼装 git 写命令及 PowerShell `Start-Process`/`saps` 启动 git 写操作。
+- `allowed_temp_dir`（配置项或 `--allowed-temp-dir` 参数）：指定相对于工作区根的临时目录，目录内创建/写入临时文件自动放行（不受 `UNDECLARED_FILE_WRITE` 拦截），但通过 `..` 或符号链接逃出该临时目录时仍按 `WORKSPACE_ESCAPE` 拦截。
+- `test-static-check` 除 `Runtime.exec`、`ProcessBuilder`、`Socket`/`ServerSocket`/`HttpClient`、越界写文件外，同样检出 Java 8 的 `new URL(...).openStream()` / `.openConnection()` 及 `HttpURLConnection` / `URLConnection`。

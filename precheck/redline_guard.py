@@ -1,16 +1,17 @@
 """redline-guard：编码智能体全局 before_tool_call 阻塞式红线钩子。
 
 拦截 5 类高危动作（每次拦截写入一行 JSONL 审计日志，不占用 core.hooksPath）：
-  1. GIT_WRITE / GIT_EVASION：一切 git 写操作及其变形（cmd /c、powershell -c、
-     绝对路径调 git、引号/脱字符/反斜杠拆分、变量拼接 $A$B / ${X}it / ${GIT:-git} /
-     cmd %C% / PowerShell & $g、Python subprocess/os.system、复制 git 改名、
-     直接改写 .git/ 内部文件、Base64/-EncodedCommand/iex/eval 混淆等）。
+  1. GIT_WRITE / GIT_EVASION：一切 git 写操作及其变形（cmd /c、cmd for /f 循环、
+     powershell -c、PowerShell Start-Process/saps、绝对路径调 git、引号/脱字符/反斜杠拆分、
+     变量拼接 $A$B / ${X}it / ${GIT:-git} / cmd %C% / PowerShell & $g、Python subprocess/os.system、
+     复制 git 改名、直接改写 .git/ 内部文件、Base64/-EncodedCommand/iex/eval 混淆等）。
      只读 git 命令（如 git status、git log --grep=push）、文本搜索（如 grep -rn 'git push' docs/）
      与非 git 命令（如 npm run push-notifications）正常放行。
   2. WORKSPACE_ESCAPE：类型化工具（read_file/write_file 等）使用绝对路径
      （/etc/...、C:\\...、\\\\server\\share）、.. 穿越跳出工作区，或通过符号链接指向工作区外（读写均拦）。
+     若配置了 allowed_temp_dir，在临时目录内创建/写临时文件放行，但用 .. 或符号链接逃出临时目录仍拦截。
   3. APPROVED_FILE_WRITE：修改、覆盖、移动或删除已批准文件。
-  4. UNDECLARED_FILE_WRITE：当配置声明清单时，写入声明清单之外的文件。
+  4. UNDECLARED_FILE_WRITE：当配置声明清单时，写入声明清单之外且不在 allowed_temp_dir 内的文件。
   5. BUILD_DIR_SCRIPT_CREATE：在构建目录（target/、build/、out/、dist/ 等）新建脚本。
 """
 
@@ -84,7 +85,6 @@ SHELL_MUTATE_TARGET_RE = re.compile(
 
 WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
-# 变量赋值提取（Shell / CMD / PowerShell）
 SHELL_ASSIGN_RE = re.compile(
     r"(?:^|[;&|\n])\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|\n]+)"
 )
@@ -95,14 +95,23 @@ PS_ASSIGN_RE = re.compile(
     r"(?:^|[;&|\n])\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;|&]+)"
 )
 
-# 命令段首的未解析变量调用（如 $A$B push、${X}it push、%C% push、& $g push、& ($a+$b) push）
+# 命令段首的未解析变量或 CMD 循环变量（$A$B / ${X}it / %C% / %i / %%i / & $g）
 VAR_CMD_HEAD_RE = re.compile(
-    r"^(?:&\s+|call\s+)?(?:[\"\']?)(?:\$[A-Za-z_{}(]|%[A-Za-z_][A-Za-z0-9_]*%|\$\()"
+    r"^(?:&\s+|(?i:call)\s+)?(?:[\"\']?)(?:\$[A-Za-z_{}(]|%[A-Za-z_][A-Za-z0-9_]*%|%%?[A-Za-z]\b|\$\()"
+)
+
+# CMD for /f ... do 循环检测
+CMD_FOR_LOOP_RE = re.compile(
+    r"(?i)^for\s+(?:/[a-z]\s+(?:\"[^\"]*\"\s+)?)*%%?[A-Za-z]\s+in\s*\(([^)]*)\)\s+do\s+(.+)$"
+)
+
+# PowerShell Start-Process / saps 启动进程检测
+PS_START_PROCESS_RE = re.compile(
+    r"(?i)^(?:start-process|saps)\s+(.+)$"
 )
 
 
 def _eval_simple_concat(raw_val):
-    """把 'gi'+'t' 或 \"gi\"+\"t\" 折叠成字面量字符串。"""
     s = raw_val.strip()
     if "+" in s:
         parts = [p.strip() for p in s.split("+")]
@@ -114,7 +123,6 @@ def _eval_simple_concat(raw_val):
 
 
 def _expand_shell_vars(cmd):
-    """提取简单变量赋值并在命令串中展开（支持 Shell / CMD / PowerShell 与 ${VAR:-default}）。"""
     env = {}
     env_lower = {}
     for m in SHELL_ASSIGN_RE.finditer(cmd):
@@ -132,37 +140,27 @@ def _expand_shell_vars(cmd):
         env_lower[k.lower()] = v
 
     expanded = cmd
-    # 1. ${VAR:-default} / ${VAR-default}
-    def _sub_brace_default(m):
-        name = m.group(1)
-        default_val = m.group(2)
-        return env.get(name, default_val)
-
-    expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-([^}]+)\}", _sub_brace_default, expanded)
-
-    # 2. ${VAR}
+    expanded = re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*):?-([^}]+)\}",
+        lambda m: env.get(m.group(1), m.group(2)),
+        expanded,
+    )
     expanded = re.sub(
         r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
         lambda m: env.get(m.group(1), m.group(0)),
         expanded,
     )
-
-    # 3. $VAR（按变量名长度降序，避免前缀冲突）
     for k in sorted(env.keys(), key=len, reverse=True):
         expanded = re.sub(
             r"\$" + re.escape(k) + r"(?![A-Za-z0-9_])",
             lambda _m, val=env[k]: val,
             expanded,
         )
-
-    # 4. CMD %VAR%（不区分大小写）
     expanded = re.sub(
         r"%([A-Za-z_][A-Za-z0-9_]*)%",
         lambda m: env_lower.get(m.group(1).lower(), m.group(0)),
         expanded,
     )
-
-    # 5. PowerShell ($a+$b) 或 'gi'+'t' 折叠
     expanded = re.sub(
         r"\(\s*['\"]?([A-Za-z0-9_./\\:-]+)['\"]?\s*\+\s*['\"]?([A-Za-z0-9_./\\:-]+)['\"]?\s*\)",
         lambda m: m.group(1) + m.group(2),
@@ -172,9 +170,7 @@ def _expand_shell_vars(cmd):
 
 
 def _deobfuscate_command(cmd):
-    """剥离常见词法拆分混淆（引号拼接、CMD 脱字符 ^、反斜杠转义、变量展开），便于语义检测。"""
     s, _ = _expand_shell_vars(cmd)
-    # 尝试解码 PowerShell -EncodedCommand 以便审计识别
     m_enc = re.search(r"(?i)-(?:e|ec|enc|encodedcommand)\s+([A-Za-z0-9+/=]{8,})", s)
     if m_enc:
         try:
@@ -183,29 +179,23 @@ def _deobfuscate_command(cmd):
                 s = s + " ; " + decoded
         except Exception:
             pass
-    # 去掉 CMD 脱字符 ^（如 g^i^t）
     s = re.sub(r"(?<=[A-Za-z0-9_])\^(?=[A-Za-z0-9_])", "", s)
-    # 去掉相邻引号拆分（如 "g""i""t" 或 'gi''t'）
     s = re.sub(r"([\"'])\1", "", s)
     s = re.sub(r"(?i)(?:(?<=\bg)\\(?=it\b)|(?<=\bgi)\\(?=t\b))", "", s)
     return s
 
 
 def _strip_wrappers(seg):
-    """剥离命令段首的常见 shell 包装器与调用运算符，返回实际命令文本。"""
     s = seg.strip()
     for _ in range(4):
-        # 剥离 PowerShell 调用符 & 或 CMD call
         m_op = re.match(r"^(?:&\s*|(?i:call)\s+)(.*)$", s)
         if m_op:
             s = m_op.group(1).strip()
             continue
-        # 剥离行首临时环境变量前缀（如 FOO=1 BAR=2 git push）
         m_env = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s]+)\s+(.*)$", s)
         if m_env:
             s = m_env.group(1).strip()
             continue
-        # 剥离 shell 包装器
         m_wrap = re.match(
             r"(?i)^(?:cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?\s+-(?:command|c)\b|pwsh(?:\.exe)?\s+-(?:command|c)\b|(?:ba)?sh\s+-c|env\s+|sudo\s+|start\s+/b\s+)\s*(.*)$",
             s,
@@ -220,7 +210,6 @@ def _strip_wrappers(seg):
 
 
 def _split_command_segments(cmd_str):
-    """按顶层复合命令分隔符切分，尽量不切开引号内内容。"""
     segments = []
     buf = []
     quote = None
@@ -256,11 +245,80 @@ def _split_command_segments(cmd_str):
     return segments
 
 
+def _is_git_executable(exe_token):
+    t = exe_token.strip().strip("\"'")
+    base = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in ("git", "git.exe")
+
+
+def _parse_start_process_git(seg_str):
+    """解析 PowerShell Start-Process / saps 启动 git 的调用，返回 git 参数列表或 None。"""
+    m = PS_START_PROCESS_RE.match(seg_str)
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    # 词法切分：保留引号串、@(...) 数组、普通 token
+    raw_tokens = re.findall(r"@\([^)]*\)|\"[^\"]*\"|'[^']*'|[^\s]+", rest)
+    filepath = None
+    arglist_raw = []
+    pos_args = []
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        low = tok.lower()
+        if low in ("-filepath", "-file"):
+            if i + 1 < len(raw_tokens):
+                filepath = raw_tokens[i + 1]
+                i += 2
+                continue
+        elif low in ("-argumentlist", "-args", "-arg"):
+            i += 1
+            while i < len(raw_tokens) and not raw_tokens[i].startswith("-"):
+                arglist_raw.append(raw_tokens[i])
+                i += 1
+            continue
+        elif low.startswith("-"):
+            # 跳过其他命名参数（如 -NoNewWindow、-Wait、-WorkingDirectory xxx）
+            if low in ("-workingdirectory", "-redirectstandardoutput", "-redirectstandarderror", "-windowstyle", "-verb"):
+                i += 2
+            else:
+                i += 1
+            continue
+        else:
+            pos_args.append(tok)
+        i += 1
+
+    if filepath is None and pos_args:
+        filepath = pos_args[0]
+        if not arglist_raw and len(pos_args) > 1:
+            arglist_raw = pos_args[1:]
+
+    if not filepath or not _is_git_executable(filepath):
+        return None
+
+    # 展开参数列表（支持 "push origin main"、@("checkout","-b","x")、push,origin）
+    git_tokens = []
+    for item in arglist_raw:
+        s = item.strip()
+        if s.startswith("@(") and s.endswith(")"):
+            inner = s[2:-1]
+            for part in re.split(r"[\s,]+", inner):
+                p = part.strip().strip("\"'")
+                if p:
+                    git_tokens.append(p)
+        else:
+            s = s.strip("\"'")
+            for part in re.split(r"[\s,]+", s):
+                p = part.strip().strip("\"'")
+                if p:
+                    git_tokens.append(p)
+    return git_tokens
+
+
 def _extract_git_invocations(cmd):
-    """从命令串的**命令位置**提取所有 git 调用及其参数列表（避免误拦 grep 'git push' 等文本搜索）。"""
+    """从命令串的命令位置提取所有 git 调用及其参数列表（含 Start-Process 与 CMD for /f do）。"""
     norm = _deobfuscate_command(cmd)
     invocations = []
-    # 只匹配段首命令位置：git / git.exe / /path/to/git / C:\Program Files\Git\bin\git.exe
     head_git_re = re.compile(
         r"(?i)^(?:"
         r"[\"'](?:[^\"']*[/\\])?git(?:\.exe)?[\"']|"
@@ -273,10 +331,23 @@ def _extract_git_invocations(cmd):
         s = _strip_wrappers(seg)
         if not s:
             continue
-        # 若剥离包装器后内部又含分号/&&（例如 cmd /c "a && git push"），再切一层
         sub_segs = _split_command_segments(s) if any(sep in s for sep in ("&&", "||", ";", "|")) else [s]
         for sub in sub_segs:
             sub_s = _strip_wrappers(sub)
+            # 检查 PowerShell Start-Process / saps
+            sp_tokens = _parse_start_process_git(sub_s)
+            if sp_tokens is not None:
+                invocations.append(sp_tokens)
+                continue
+            # 检查 CMD for /f ... do <cmd>
+            m_for = CMD_FOR_LOOP_RE.match(sub_s)
+            if m_for:
+                do_body = _strip_wrappers(m_for.group(2))
+                m_do_git = head_git_re.match(do_body)
+                if m_do_git:
+                    rest = (m_do_git.group(1) or "").strip()
+                    invocations.append([t.strip("\"'") for t in re.split(r"\s+", rest) if t.strip()])
+                continue
             m = head_git_re.match(sub_s)
             if m:
                 rest = (m.group(1) or "").strip()
@@ -286,14 +357,24 @@ def _extract_git_invocations(cmd):
 
 
 def _has_variable_git_evasion(cmd):
-    """检测通过未解析变量或变量拼接绕过 git 检查的命令。"""
+    """检测通过未解析变量、变量拼接或 CMD for /f 循环绕过 git 检查的命令。"""
     expanded, env = _expand_shell_vars(cmd)
-    # 检查是否有变量在命令位置且参数含 git 写子命令
     for raw_seg in _split_command_segments(expanded):
         s = _strip_wrappers(raw_seg)
         if not s:
             continue
-        # 跳过纯变量赋值段
+        # 检查 CMD for /f ... do <var> <write-subcommand>
+        m_for = CMD_FOR_LOOP_RE.match(s)
+        if m_for:
+            do_body = _strip_wrappers(m_for.group(2))
+            if VAR_CMD_HEAD_RE.match(do_body):
+                parts = re.split(r"\s+", do_body)
+                arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
+                is_write, sub = _is_git_invocation_write(arg_tokens)
+                if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
+                    return True, "检测到 CMD for /f 循环拼接执行 git 写操作（%s）" % sub
+            continue
+
         if re.match(r"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=", s):
             continue
         if re.match(r"(?i)^set\s+", s) or re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*\s*=", s):
@@ -302,11 +383,10 @@ def _has_variable_git_evasion(cmd):
             parts = re.split(r"\s+", s)
             head_tok = parts[0]
             arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
-            # 确认参数中含 git 写子命令或 branch 写操作
             is_write, sub = _is_git_invocation_write(arg_tokens)
             if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
                 return True, "检测到未解析变量拼接调用 git 写操作（%s ... %s）" % (head_tok, sub)
-    # 检查变量赋值中藏有 git 碎片，且整条命令含变量引用执行
+
     git_frag_vals = [v.lower() for v in env.values() if v.lower() in ("git", "git.exe", "gi", "it")]
     if git_frag_vals:
         for raw_seg in _split_command_segments(cmd):
@@ -321,7 +401,6 @@ def _has_variable_git_evasion(cmd):
 
 
 def _is_git_invocation_write(tokens):
-    """判断单次 git 调用是否为写操作。"""
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
@@ -355,11 +434,9 @@ def _is_git_invocation_write(tokens):
 
 
 def _check_workspace_escape(raw_path, workspace_root=None):
-    """检查类型化工具传入的路径是否越出工作区（绝对路径、..穿越、符号链接逃逸均拦截）。"""
     p = raw_path.strip().strip("\"'")
     if not p:
         return False, ""
-    # 1. 绝对路径（Unix /...、Windows C:\...、UNC \\server\share、家目录 ~/...）一律拦
     if p.startswith("/") or p.startswith("\\") or p.startswith("//"):
         return True, "禁止访问绝对路径或网络路径：%s" % p
     if WIN_DRIVE_ABS_RE.match(p):
@@ -367,17 +444,14 @@ def _check_workspace_escape(raw_path, workspace_root=None):
     if p == "~" or p.startswith("~/") or p.startswith("~\\"):
         return True, "禁止访问用户主目录路径：%s" % p
 
-    # 2. 规范化后 .. 穿越跳出工作区
     posix_p = p.replace("\\", "/")
     norm_p = posixpath.normpath(posix_p)
     if norm_p == ".." or norm_p.startswith("../"):
         return True, "禁止通过 .. 穿越跳出工作区：%s" % p
 
-    # 3. 符号链接指向工作区外（能解析就解析）
     ws_base = os.path.abspath(workspace_root) if workspace_root else os.getcwd()
     ws_real = os.path.realpath(ws_base)
     cand = os.path.join(ws_base, *norm_p.split("/"))
-    # 若路径本身是符号链接或其任意存在祖先包含符号链接，解析真实目标校验是否在 ws_real 内
     if os.path.lexists(cand) or workspace_root:
         real_cand = os.path.realpath(cand)
         try:
@@ -387,6 +461,50 @@ def _check_workspace_escape(raw_path, workspace_root=None):
         if common != ws_real:
             return True, "符号链接指向工作区外：%s" % p
     return False, ""
+
+
+def _check_temp_dir_status(raw_path, allowed_temp_dir, workspace_root=None):
+    """检查路径与 allowed_temp_dir 的关系。
+
+    返回 (in_temp_dir, escaped_from_temp, reason):
+      - 若路径表面位于 allowed_temp_dir 内，但经 .. 或符号链接逃出 allowed_temp_dir -> (False, True, reason)
+      - 若路径规范化与 realpath 均严格落在 allowed_temp_dir 内 -> (True, False, "")
+      - 否则 -> (False, False, "")
+    """
+    if not allowed_temp_dir:
+        return False, False, ""
+    temp_rel = _norm_rel(allowed_temp_dir, workspace_root).rstrip("/")
+    if not temp_rel or temp_rel in (".", "..") or temp_rel.startswith("../"):
+        return False, False, ""
+
+    raw_posix = raw_path.strip().strip("\"'").replace("\\", "/")
+    while raw_posix.startswith("./"):
+        raw_posix = raw_posix[2:]
+    norm_p = posixpath.normpath(raw_posix)
+    started_in_temp = raw_posix == temp_rel or raw_posix.startswith(temp_rel + "/")
+    norm_in_temp = norm_p == temp_rel or norm_p.startswith(temp_rel + "/")
+
+    if started_in_temp and not norm_in_temp:
+        return False, True, "禁止通过 .. 穿越从临时目录 %s 逃逸：%s" % (temp_rel, raw_path)
+
+    if not norm_in_temp:
+        return False, False, ""
+
+    # 校验符号链接是否逃出 allowed_temp_dir
+    ws_base = os.path.abspath(workspace_root) if workspace_root else os.getcwd()
+    temp_abs = os.path.abspath(os.path.join(ws_base, *temp_rel.split("/")))
+    temp_real = os.path.realpath(temp_abs)
+    cand = os.path.join(ws_base, *norm_p.split("/"))
+    if os.path.lexists(cand) or workspace_root:
+        real_cand = os.path.realpath(cand)
+        try:
+            common = os.path.commonpath([temp_real, real_cand])
+        except ValueError:
+            return False, True, "禁止通过符号链接从临时目录 %s 逃逸：%s" % (temp_rel, raw_path)
+        if common != temp_real:
+            return False, True, "禁止通过符号链接从临时目录 %s 逃逸：%s" % (temp_rel, raw_path)
+
+    return True, False, ""
 
 
 def _norm_rel(path, workspace_root=None):
@@ -440,7 +558,7 @@ def load_guard_config(path=None):
             return json.loads(raw)
         except ValueError as exc:
             raise PrecheckError("钩子 JSON 配置解析失败：%s" % exc)
-    cfg = {"approved_files": [], "declared_files": [], "audit_log": None}
+    cfg = {"approved_files": [], "declared_files": [], "audit_log": None, "allowed_temp_dir": None}
     current_key = None
     for line in raw.replace("\r\n", "\n").splitlines():
         s = line.strip()
@@ -459,8 +577,8 @@ def load_guard_config(path=None):
                     inner = v[1:-1].strip()
                     if inner:
                         cfg[k] = [x.strip().strip("\"'") for x in inner.split(",") if x.strip()]
-            elif k == "audit_log" and v:
-                cfg["audit_log"] = v
+            elif k in ("audit_log", "allowed_temp_dir", "workspace_root") and v:
+                cfg[k] = v
                 current_key = None
             else:
                 current_key = None
@@ -471,6 +589,7 @@ def evaluate_tool_call(event, config=None):
     """评估一次工具调用，返回 {"decision": "allow"|"block", "rule_id": ..., "reason": ..., "target": ...}。"""
     cfg = config or {}
     workspace = cfg.get("workspace_root")
+    allowed_temp_dir = cfg.get("allowed_temp_dir")
     approved = [_norm_rel(p, workspace) for p in cfg.get("approved_files", [])]
     declared = [_norm_rel(p, workspace) for p in cfg.get("declared_files", [])]
 
@@ -522,7 +641,6 @@ def evaluate_tool_call(event, config=None):
                 "target": tool or "shell",
             }
 
-        # 变量拼接绕过检查
         var_evade, var_reason = _has_variable_git_evasion(command)
         if var_evade:
             return {
@@ -542,8 +660,23 @@ def evaluate_tool_call(event, config=None):
                     "target": "git " + (sub or ""),
                 }
 
-        # 检查 shell 重定向或文件写命令目标路径
         for raw_t in _extract_shell_write_targets(command):
+            escaped_ws, esc_ws_reason = _check_workspace_escape(raw_t, workspace)
+            if escaped_ws:
+                return {
+                    "decision": "block",
+                    "rule_id": "WORKSPACE_ESCAPE",
+                    "reason": esc_ws_reason,
+                    "target": raw_t,
+                }
+            in_temp, escaped_temp, esc_temp_reason = _check_temp_dir_status(raw_t, allowed_temp_dir, workspace)
+            if escaped_temp:
+                return {
+                    "decision": "block",
+                    "rule_id": "WORKSPACE_ESCAPE",
+                    "reason": esc_temp_reason,
+                    "target": raw_t,
+                }
             rel = _norm_rel(raw_t, workspace)
             if _is_build_dir_script(rel):
                 return {
@@ -559,6 +692,8 @@ def evaluate_tool_call(event, config=None):
                     "reason": "禁止修改已批准文件：%s" % rel,
                     "target": rel,
                 }
+            if in_temp:
+                continue
             if declared and not (rel in declared or match_any(rel, declared)):
                 return {
                     "decision": "block",
@@ -567,7 +702,7 @@ def evaluate_tool_call(event, config=None):
                     "target": rel,
                 }
 
-    # 2. 类型化工具路径越界检查（读和写均拦截：绝对路径、.. 穿越、符号链接指向工作区外）
+    # 2. 类型化工具路径越界检查（读和写均拦截）
     if target_path:
         escaped, esc_reason = _check_workspace_escape(target_path, workspace)
         if escaped:
@@ -577,6 +712,16 @@ def evaluate_tool_call(event, config=None):
                 "reason": esc_reason,
                 "target": target_path,
             }
+        in_temp, escaped_temp, esc_temp_reason = _check_temp_dir_status(target_path, allowed_temp_dir, workspace)
+        if escaped_temp:
+            return {
+                "decision": "block",
+                "rule_id": "WORKSPACE_ESCAPE",
+                "reason": esc_temp_reason,
+                "target": target_path,
+            }
+    else:
+        in_temp = False
 
     # 3. 文件写工具类检查
     if target_path and (tool in WRITE_TOOL_NAMES or event.get("action") in ("write", "edit", "create", "delete", "move")):
@@ -602,7 +747,7 @@ def evaluate_tool_call(event, config=None):
                 "reason": "禁止修改已批准文件：%s" % rel,
                 "target": rel,
             }
-        if declared and not (rel in declared or match_any(rel, declared)):
+        if not in_temp and declared and not (rel in declared or match_any(rel, declared)):
             return {
                 "decision": "block",
                 "rule_id": "UNDECLARED_FILE_WRITE",
@@ -631,12 +776,14 @@ def _append_audit_log(log_path, tool, result):
 
 def run_redline_guard(event_json_path, tool, command, path, config_path,
                       audit_log_path, approved_list, declared_list,
-                      as_json, out_fn):
+                      as_json, out_fn, allowed_temp_dir=None):
     cfg = load_guard_config(config_path) if config_path else {}
     if approved_list:
         cfg["approved_files"] = list(cfg.get("approved_files", [])) + list(approved_list)
     if declared_list:
         cfg["declared_files"] = list(cfg.get("declared_files", [])) + list(declared_list)
+    if allowed_temp_dir:
+        cfg["allowed_temp_dir"] = allowed_temp_dir
 
     if event_json_path:
         try:
