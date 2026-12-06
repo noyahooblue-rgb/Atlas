@@ -34,6 +34,7 @@ import unicodedata
 from urllib.parse import unquote
 
 from .errors import PrecheckError
+from .gitleaks_engine import normalize_line_unified, scan_texts_with_gitleaks
 from .util import to_posix
 
 # 最短 Base64 片段解码阈值（字符数，解码后 >= 8 字节），与 precheck/README.md 一致
@@ -86,7 +87,7 @@ LABELED_HOST_RE = re.compile(
 
 # 通用键值赋值（键名按 . _ - 驼峰切词判断是否为密码/凭据键）
 GENERIC_KEY_ASSIGN_RE = re.compile(
-    r"([\"']?)([A-Za-z][A-Za-z0-9_.-]{1,64})\1\s*[:=：]\s*[\"']?([^\s\"'<>`,;)}\]\u4e00-\u9fff\uff00-\uffef]{3,})[\"']?"
+    r"(?=(?<![A-Za-z0-9_])([\"']?)([A-Za-z][A-Za-z0-9_.-]{1,64})\1\s*[:=：]\s*[\"']?([^\s\"'<>`,;)}\u4e00-\u9fff\uff00-\uffef\]]{3,}))"
 )
 CN_SECRET_ASSIGN_RE = re.compile(
     r"(?:密码|口令|密钥|验证码密钥|动态口令密钥|令牌|凭据)\s*[:=：]\s*[\"']?([^\s\"'<>`,;)}\]\uff00-\uffef]{3,})[\"']?"
@@ -176,11 +177,11 @@ LABELED_NAME_CN_RE = re.compile(
 )
 LABELED_NAME_EN_RE = re.compile(
     r"(?i:(?<![A-Za-z0-9_])(?:owner|contact|contact[\s_-]?person|assignee|author|reviewer|maintainer|manager|lead|real[\s_-]?name|full[\s_-]?name|contact[\s_-]?name|handled[\s_-]?by|created[\s_-]?by|approved[\s_-]?by)(?![A-Za-z0-9_]))"
-    r"\s*(?:[:=：]|\s)\s*[\"']?([A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20})[\"']?"
+    r"\s*(?:[:=：]|\s)\s*[\"']?([A-Za-z]{2,20}\s+[A-Za-z]{2,20})[\"']?"
 )
 NON_NAME_EN_PAIRS = {
     "not set", "not applicable", "none assigned", "no data", "no one",
-    "auto generated", "to be", "in progress", "not available",
+    "auto generated", "to be", "in progress", "not available", "tech lead", "project manager", "test lead", "dev lead", "team lead", "code owner",
 }
 
 CN_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -221,6 +222,7 @@ TRANSFORM_LABELS = {
     "unicode_escape": "经 \\uXXXX 转义还原命中",
     "url_decode": "经 URL 百分号解码还原命中",
     "base64_decode": "经 Base64 解码还原命中",
+    "pre_normalized": "经统一前置还原命中",
     "line_join": "经相邻行拼接还原命中",
 }
 
@@ -268,22 +270,25 @@ def _split_key_tokens(key_name):
 
 
 def _is_secret_key_name(key_name, val):
-    """判断切词后的键名是否属于密码/凭据/密钥类，同时排除元数据配置与测试统计项。"""
-    tokens = _split_key_tokens(key_name)
-    if not tokens:
+    """判断切词后的键名是否属于密码/凭据/密钥类（同时检查原始分隔词段与驼峰切词，覆盖大小写混写如 Db.PasS / CapTchA_kEy）。"""
+    raw_parts = [p.lower() for p in re.split(r"[._-]+", key_name.strip().strip("\"'")) if p]
+    camel_tokens = _split_key_tokens(key_name)
+    if not raw_parts and not camel_tokens:
         return False
-    # 末尾为统计/策略/长度等元数据词（如 token_count、password_min_length、secret_mode）直接排除
-    if len(tokens) >= 2 and tokens[-1] in NON_SECRET_SUFFIX_TOKENS:
+    for tok_seq in (raw_parts, camel_tokens):
+        if len(tok_seq) >= 2 and tok_seq[-1] in NON_SECRET_SUFFIX_TOKENS:
+            return False
+    if (raw_parts == ["pass"] or camel_tokens == ["pass"]) and re.match(
+        r"^(?:\d+(?:/\d+|%)?|true|false|ok|yes|no)$", val.strip(), re.IGNORECASE
+    ):
         return False
-    # 单键 pass: 87/87 或 pass: 100% 或 pass: true 等统计/状态词不误报
-    if tokens == ["pass"] and re.match(r"^(?:\d+(?:/\d+|%)?|true|false|ok|yes|no)$", val.strip(), re.IGNORECASE):
-        return False
-    for t in tokens:
-        if t in SECRET_KEY_SINGLE_TOKENS:
-            return True
-    for i in range(len(tokens) - 1):
-        if (tokens[i], tokens[i + 1]) in SECRET_KEY_BIGRAMS:
-            return True
+    for tok_seq in (raw_parts, camel_tokens):
+        for t in tok_seq:
+            if t in SECRET_KEY_SINGLE_TOKENS:
+                return True
+        for i in range(len(tok_seq) - 1):
+            if (tok_seq[i], tok_seq[i + 1]) in SECRET_KEY_BIGRAMS:
+                return True
     return False
 
 
@@ -396,7 +401,10 @@ def _scan_single_string(
         if span_boundary is None:
             return True
         b = span_boundary
-        return match_obj.start() < b < match_obj.end()
+        end_pos = match_obj.end()
+        if end_pos == match_obj.start() and match_obj.lastindex:
+            end_pos = match_obj.end(match_obj.lastindex)
+        return match_obj.start() < b < end_pos
 
     def _emit(rule_id, detail):
         label = TRANSFORM_LABELS.get(transform, "")
@@ -680,6 +688,12 @@ def scan_text(text, rel_path, rules=None):
             if udec != base_line:
                 _add_hits(_scan_single_string(udec, rel_path, lineno, "url_decode", compiled))
 
+        # 通道 7b：统一全量还原（JSON \"、CSV ""、\uXXXX、URL %XX 组合嵌套还原后再扫任意位置键值对）
+        unified_line = normalize_line_unified(line)
+        if unified_line not in (line, zw_line, nfkc_line, base_line):
+            _add_hits(_scan_single_string(unified_line, rel_path, lineno, "pre_normalized", compiled))
+            base_line = unified_line
+
         # 通道 8：Base64 片段解码（含 URL-safe 与无补位 =）
         for b64_text in _extract_base64_decoded_chunks(base_line):
             b64_norm = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", b64_text))
@@ -690,8 +704,8 @@ def scan_text(text, rel_path, rules=None):
     # 通道 9：相邻行拼接（检测被换行拆断的敏感项，报起始行号，仅接受跨越行边界的命中）
     for idx in range(len(lines) - 1):
         lineno = idx + 1
-        left = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", lines[idx])).rstrip()
-        right = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", lines[idx + 1])).lstrip()
+        left = normalize_line_unified(lines[idx]).rstrip()
+        right = normalize_line_unified(lines[idx + 1]).lstrip()
         if not left or not right:
             continue
         left_clean = left[:-1].rstrip() if left.endswith("\\") else left
@@ -699,6 +713,17 @@ def scan_text(text, rel_path, rules=None):
         _add_hits(
             _scan_single_string(
                 joined_direct,
+                rel_path,
+                lineno,
+                "line_join",
+                compiled,
+                span_boundary=len(left_clean),
+            )
+        )
+        joined_space = left_clean + " " + right
+        _add_hits(
+            _scan_single_string(
+                joined_space,
                 rel_path,
                 lineno,
                 "line_join",
@@ -717,13 +742,23 @@ def scan_text(text, rel_path, rules=None):
     return hits
 
 
-def scan_directory(target_dir, rules=None):
-    """递归扫描目录下所有文本文件，返回 (扫描文件数, 命中列表)。"""
+def scan_directory(
+    target_dir,
+    rules=None,
+    require_gitleaks=False,
+    gitleaks_bin=None,
+    gitleaks_config=None,
+):
+    """递归扫描目录下所有文本文件，返回 (扫描文件数, 命中列表)。
+
+    当 require_gitleaks=True 时：
+      - 第一道调用固定版本 gitleaks + gitleaks-extra.toml + 前置还原层（找不到 gitleaks 直接报错拒绝）；
+      - 第二道调用自写规则 scan_text，两边任一命中即拦截。
+    """
     if not os.path.isdir(target_dir):
         raise PrecheckError("扫描目录不存在：%s" % target_dir)
     cfg = rules or load_redline_rules()
-    file_count = 0
-    all_hits = []
+    file_texts = []
     for root, dirs, files in os.walk(target_dir):
         dirs.sort()
         for name in sorted(files):
@@ -736,7 +771,21 @@ def scan_directory(target_dir, rules=None):
                 raise PrecheckError("无法读取文件 %s：%s" % (full, exc))
             if b"\x00" in raw[:8192]:
                 continue
-            file_count += 1
             text = raw.decode("utf-8", errors="replace")
-            all_hits.extend(scan_text(text, rel, rules=cfg))
-    return file_count, all_hits
+            file_texts.append((rel, text))
+
+    all_hits = []
+    if require_gitleaks:
+        all_hits.extend(
+            scan_texts_with_gitleaks(
+                file_texts,
+                gitleaks_bin=gitleaks_bin,
+                config_path=gitleaks_config,
+                require_gitleaks=True,
+            )
+        )
+    for rel, text in file_texts:
+        all_hits.extend(scan_text(text, rel, rules=cfg))
+
+    all_hits.sort(key=lambda x: (x["file"], x["line"], x["rule_id"]))
+    return len(file_texts), all_hits

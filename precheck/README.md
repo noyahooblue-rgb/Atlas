@@ -261,3 +261,12 @@ python -m precheck test-static-check src/test
 - `precheck/hooks/hooks.yaml` 提供全局 `before_tool_call` 阻塞钩子示例，不占用也不修改 git 全局 `core.hooksPath`，无需管理员权限；拦截覆盖 CMD `for /f ... do` 拼装 git 写命令及 PowerShell `Start-Process`/`saps` 启动 git 写操作。
 - `allowed_temp_dir`（配置项或 `--allowed-temp-dir` 参数）：指定相对于工作区根的临时目录，目录内创建/写入临时文件自动放行（不受 `UNDECLARED_FILE_WRITE` 拦截），但通过 `..` 或符号链接逃出该临时目录时仍按 `WORKSPACE_ESCAPE` 拦截。
 - `test-static-check` 除 `Runtime.exec`、`ProcessBuilder`、`Socket`/`ServerSocket`/`HttpClient`、越界写文件外，同样检出 Java 8 的 `new URL(...).openStream()` / `.openConnection()` 及 `HttpURLConnection` / `URLConnection`。
+
+### gitleaks 脱敏引擎与固定版本校验（cnk2x7c6）
+- 引擎：`gitleaks v8.30.1`（MIT，官方 release 单文件，不使用 GitHub Action）：
+  - Linux x64（`gitleaks_8.30.1_linux_x64.tar.gz`）SHA-256：`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`
+  - Windows x64（`gitleaks_8.30.1_windows_x64.zip`）SHA-256：`d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e`
+- 规则配置：`precheck/rules/gitleaks-extra.toml`（`[extend] useDefault = true`），补充工号/账号、中文角色+人名、英文大小写混写人名、`captchaKey`、内网主机名/IP/URL（含中文直连）、任意位置大小写无关键值口令与占位符 `allowlist`。
+- 薄前置还原层：`precheck/gitleaks_engine.py` 先还原零宽字符、全角 NFKC、HTML 实体、`\uXXXX`、JSON `\/` 与 `\"`、CSV `""`、URL `%XX` 及跨两行拼接，再交 `gitleaks stdin --max-decode-depth 5` 扫描并将命中行号映射回原 `file:line`。
+- 保底策略：`relay pack` / `relay unpack` 找不到 `gitleaks` 程序时直接拒绝打包（退出码 2，绝不悄悄退回放行）；自写 `sanitize.py` 保留为第二道防线，两边任一命中即拦。
+- `test-static-check` 已覆盖 Java 8 `InetAddress.getByName` / `getAllByName` / `getByAddress` / `getLocalHost` / `isReachable` 等 DNS 解析网络访问。

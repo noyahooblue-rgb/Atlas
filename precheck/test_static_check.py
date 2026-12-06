@@ -4,7 +4,8 @@
   TEST_RUNTIME_EXEC     Runtime.getRuntime().exec / Runtime.exec / 反射调用 Runtime
   TEST_PROCESS_BUILDER  ProcessBuilder / java.lang.ProcessBuilder / subprocess 进程执行
   TEST_NETWORK_SOCKET   Socket / ServerSocket / DatagramSocket / SocketChannel /
-                        URL.openStream / URL.openConnection / HttpURLConnection / URLConnection
+                        URL.openStream / URL.openConnection / HttpURLConnection / URLConnection /
+                        InetAddress DNS 解析（getByName / getAllByName / getByAddress / isReachable）
   TEST_OUTSIDE_WRITE    工作区外文件写入（绝对路径、父目录穿越 ..、user.home 等）
 """
 
@@ -43,9 +44,11 @@ RULES = [
             r"\b(?:java\.net\.)?Socket\b\s+\w+\s*=|"
             r"\bnew\s+(?:java\.net\.)?URL\s*\([^\n]*\)\s*\.\s*(?:openStream|openConnection)\s*\(|"
             r"\.\s*(?:openStream|openConnection)\s*\(|"
-            r"\b(?:java\.net\.)?(?:HttpURLConnection|HttpsURLConnection|URLConnection)\b"
+            r"\b(?:java\.net\.)?(?:HttpURLConnection|HttpsURLConnection|URLConnection)\b|"
+            r"\b(?:java\.net\.)?Inet(?:4|6)?Address\s*\.\s*(?:getByName|getAllByName|getByAddress|getLocalHost)\s*\(|"
+            r"\b(?:java\.net\.)?Inet(?:4|6)?Address\b[^\n]*\.\s*(?:isReachable|getHostName|getCanonicalHostName)\s*\("
         ),
-        "测试代码禁止直接打开底层网络 Socket 或 URL 网络连接",
+        "测试代码禁止直接打开底层网络 Socket、URL 网络连接或发起 DNS 解析",
     ),
     (
         "TEST_OUTSIDE_WRITE",

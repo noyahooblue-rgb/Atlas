@@ -82,5 +82,24 @@ class TestStaticCheckTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["hit_count"], 0)
 
 
+
+    def test_detects_java8_inetaddress_dns_resolution(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = os.path.join(td, "DnsTest.java")
+            _write(bad, "\n".join([
+                "import java.net.InetAddress;",
+                "public class DnsTest {",
+                "  void t1() throws Exception { InetAddress.getByName(\"demo.internal\"); }",
+                "  void t2() throws Exception { InetAddress.getAllByName(\"demo.internal\"); }",
+                "  void t3() throws Exception { InetAddress.getLocalHost(); }",
+                "  void t4(InetAddress a) throws Exception { a.isReachable(1000); }",
+                "}",
+            ]))
+            rc, out, _ = _run_cli(["test-static-check", td, "--json"])
+            self.assertEqual(rc, 1)
+            data = json.loads(out)
+            hit_lines = {h["line"] for h in data["hits"]}
+            self.assertTrue({3, 4, 5, 6}.issubset(hit_lines), data["hits"])
+
 if __name__ == "__main__":
     unittest.main()

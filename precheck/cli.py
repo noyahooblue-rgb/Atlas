@@ -150,6 +150,8 @@ def build_parser():
     p_rpack.add_argument("outbox", help="待外带目录（outbox）")
     p_rpack.add_argument("-o", "--output", required=True, help="输出新 zip 路径")
     p_rpack.add_argument("--rules", default=None, help="自定义脱敏规则 JSON")
+    p_rpack.add_argument("--gitleaks-bin", default=None, help="gitleaks 可执行文件路径（缺省按 PATH/环境变量查找）")
+    p_rpack.add_argument("--gitleaks-config", default=None, help="gitleaks 规则配置 TOML（默认 precheck/rules/gitleaks-extra.toml）")
     p_rpack.add_argument("--card-out", default=None, help="额外输出一屏决策卡新文件路径")
     p_rpack.add_argument("--meta", default=None, help="决策卡元数据 JSON")
     p_rpack.add_argument("--max-card-lines", type=int, default=35,
@@ -160,6 +162,8 @@ def build_parser():
     p_runpack.add_argument("bundle", help="打包 zip 路径")
     p_runpack.add_argument("-o", "--output", required=True, help="目标 inbox 空目录/新目录")
     p_runpack.add_argument("--rules", default=None, help="自定义脱敏规则 JSON")
+    p_runpack.add_argument("--gitleaks-bin", default=None, help="gitleaks 可执行文件路径")
+    p_runpack.add_argument("--gitleaks-config", default=None, help="gitleaks 规则配置 TOML")
 
     # --- 4. whitelist-check / receipt-check / skill-backup / skill-restore ---
     p_wl = sub.add_parser("whitelist-check", parents=[common],
@@ -258,10 +262,12 @@ def main(argv=None):
             if args.relay_cmd == "pack":
                 return relay.run_relay_pack(
                     args.outbox, args.output, args.rules, args.card_out,
-                    args.meta, args.max_card_lines, args.json, _out)
+                    args.meta, args.max_card_lines, args.json, _out,
+                    gitleaks_bin=args.gitleaks_bin, gitleaks_config=args.gitleaks_config)
             if args.relay_cmd == "unpack":
                 return relay.run_relay_unpack(
-                    args.bundle, args.output, args.rules, args.json, _out)
+                    args.bundle, args.output, args.rules, args.json, _out,
+                    gitleaks_bin=args.gitleaks_bin, gitleaks_config=args.gitleaks_config)
         if args.command == "whitelist-check":
             return whitelist.run_whitelist_check(
                 args.repo_dir, args.declared, args.base, args.config,

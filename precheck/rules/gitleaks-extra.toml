@@ -1,0 +1,117 @@
+title = "precheck gitleaks extra rules"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Global allowlist for explicit redacted placeholders and safe synthetic markers"
+regexTarget = "match"
+regexes = [
+  '''(?i)(?:<redacted>|<secret>|<token>|<user>|<home>|<password>|<placeholder>|<masked>|\*\*\*|REDACTED|LOOPBACK)''',
+]
+
+[[rules]]
+id = "precheck-staff-id"
+description = "Staff/employee/account ID with label (CN or EN, anywhere in line)"
+regex = '''(?i)(?:(?:工号|员工号|员工编号|人员编号|职员号|柜员号|操作员号|操作员|账号|用户名|登录名|登录账号)|(?:^|[^A-Za-z0-9_])(?:staff[\s_-]?id|emp(?:loyee)?[\s_-]?(?:id|no|num|code)|worker[\s_-]?id|badge[\s_-]?(?:id|no)|user[\s_-]?id|login[\s_-]?id|account(?:[\s_-]?(?:id|no|name))?|username|user_name))(?:\s*[:=：#为是]\s*|\s+)["'`]?([A-Za-z0-9._-]{3,24})["'`]?'''
+secretGroup = 1
+
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''(?i)^(?:<redacted>|<user>|<secret>|<token>|<home>|\*\*\*|redacted|loopback|none|null|true|false|default|anonymous|unknown)$''',
+  ]
+
+[[rules]]
+id = "precheck-cn-real-name"
+description = "Chinese role keyword followed by Chinese personal name"
+regex = '''(?i)(?:真实姓名|姓名|联系人|负责人|经办人|对接人|审批人姓名|审批人|复核人|提交人姓名|提交人|起草人|值班人|签字|签署人|(?:^|[^A-Za-z0-9_])(?:owner|contact|assignee|author|reviewer|maintainer))(?:\s*[:=：为是]\s*|\s+)["'`]?([\p{Han}]{2,4})'''
+secretGroup = 1
+
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''^(?:技术负责|技术负责人|架构师|测试负责|测试负责人|产品经理|项目经理|开发负责|开发负责人|安全官|管理员|系统管理|审核人|复核人|待定|未指定|占位人|匿名|角色|岗位|负责人|经办人|联系人)$''',
+  ]
+
+[[rules]]
+id = "precheck-cn-mobile-idcard"
+description = "Chinese mobile phone number or 18-digit national ID"
+regex = '''(?:^|[^0-9])(1[3-9][0-9]{9}|[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx])(?:[^0-9]|$)'''
+secretGroup = 1
+
+[[rules]]
+id = "precheck-en-real-name"
+description = "English role keyword followed by two-word personal name (case-insensitive)"
+regex = '''(?i)(?:^|[^A-Za-z0-9_])(?:owner|contact|contact[\s_-]?person|assignee|author|reviewer|maintainer|manager|lead|real[\s_-]?name|full[\s_-]?name|contact[\s_-]?name|handled[\s_-]?by|created[\s_-]?by|approved[\s_-]?by)(?:\s*[:=：]\s*|\s+)["'`]?([A-Za-z]{2,20}\s+[A-Za-z]{2,20})["'`]?'''
+secretGroup = 1
+
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''(?i)^(?:not set|not applicable|none assigned|no data|no one|auto generated|to be|in progress|not available|tech lead|project manager|test lead|dev lead|team lead|code owner)$''',
+  ]
+
+[[rules]]
+id = "precheck-captcha-key"
+description = "Captcha/Kaptcha verification key (case-insensitive, anywhere in line)"
+regex = '''(?i)(?:captcha[\s._-]?key|captcha[\s._-]?secret|captcha[\s._-]?token|kaptcha[\s._-]?key|verify[\s._-]?key|验证码密钥|动态口令密钥)(?:\s*[:=：]\s*|\s+)["'`]?([^\s"'<>`,;)}\]\p{Han}\x{ff00}-\x{ffef}]{3,})["'`]?'''
+secretGroup = 1
+
+[[rules]]
+id = "precheck-kv-password-secret"
+description = "Key-value password/credential/token/secret (case-insensitive, anywhere in line, dot/underscore/hyphen/camelCase)"
+regex = '''(?:^|[^A-Za-z0-9_])["'`]?((?:[A-Za-z0-9_.-]{0,48})?(?i:password|passwd|pwd|pass_word|passphrase|credential|credentials|secret|token|apikey|api_key|access_key|private_key|keystore|truststore|[._-]pass)|(?i:pass)|[a-z][a-z0-9]{0,24}Pass)["'`]?\s*[:=：]\s*["'`]?([^\s"'<>`,;)}\]\p{Han}\x{ff00}-\x{ffef}]{3,})["'`]?'''
+secretGroup = 2
+
+  [[rules.allowlists]]
+  regexTarget = "line"
+  regexes = [
+    '''(?i)(?:token_count|password_min_length|secret_mode|pass_rate|pass_ratio|pass_count|secret_type|token_ttl|token_timeout)\s*[:=：]''',
+    '''(?i)\bpass\s*[:=：]\s*(?:true|false|ok|yes|no|\d+(?:/\d+|%)?)(?:[^A-Za-z0-9_]|$)''',
+  ]
+
+[[rules]]
+id = "precheck-free-text-secret"
+description = "Free-text secret without = or : (CN/EN) or prefixed token"
+regex = '''(?i)(?:(?:会话令牌|访问令牌|刷新令牌|认证令牌|接口密钥|验证码密钥|动态口令密钥|私钥|口令|密码|密钥|令牌|凭据)\s+["'`]?([A-Za-z0-9._~+/=-]{6,})["'`]?|(?:^|[^A-Za-z0-9_])(?:session[\s_-]?token|access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|api[\s_-]?key|secret[\s_-]?key|private[\s_-]?key|captcha[\s_-]?key|credential|password|passwd|secret|token)\s+["'`]?([A-Za-z0-9._~+/=-]{6,})["'`]?|(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}))'''
+
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''(?i)^(?:session|access|refresh|auth|api|secret|private|captcha|credential|password|passwd|token)[\s_-]?(?:token|key)?\s+(?:count|length|policy|mode|type|header|field|name|format|rule|rules|status|state|check|checker|validator|scanner|timeout|ttl|limit|prefix|suffix|value|example|string|passed|failed|invalid|expired|missing|required|enabled|disabled)$''',
+  ]
+
+[[rules]]
+id = "precheck-url"
+description = "URL or JDBC connection string (supports Chinese-adjacent text)"
+regex = '''(?i)(?:https?|ftps?|ssh|git|wss?|s3|file|ldap|ldaps|smb|rdp|telnet)://[^\s<>"'`)\p{Han}\x{ff00}-\x{ffef}]+|jdbc:[a-z0-9_+.-]+://[^\s<>"'`)\p{Han}\x{ff00}-\x{ffef}]+'''
+
+[[rules]]
+id = "precheck-ipv4"
+description = "IPv4 address (supports Chinese-adjacent text)"
+regex = '''(?:^|[^A-Za-z0-9_.])((?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9]))(?:[^A-Za-z0-9_.]|$)'''
+secretGroup = 1
+
+  [[rules.allowlists]]
+  regexTarget = "line"
+  regexes = [
+    '''(?i)(?:version|ver|plugin|release|spotbugs|maven|junit|pitest|mockito|powermock|lombok|wiremock|toxiproxy|jdk|jre|java|python|spring|netty|build)\s*[:=@vV]?\s*(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])''',
+  ]
+
+[[rules]]
+id = "precheck-internal-hostname"
+description = "Internal/external FQDN hostname (supports Chinese-adjacent text)"
+regex = '''(?i)(?:^|[^A-Za-z0-9_./@-])([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:internal|corp|local|lan|intranet|intra|bank|com|cn|net|org|io|dev|gov|edu|cloud|svc|cluster|biz|info|co|uk|sg|hk))(?:[^A-Za-z0-9_-]|$)'''
+secretGroup = 1
+
+[[rules]]
+id = "precheck-user-path"
+description = "Local Windows or Unix user home directory path not redacted to <HOME>"
+regex = '''(?i)(?:[A-Za-z]:[\\/]Users[\\/]([^\\/\s"'`\p{Han}]+)|(?:^|[^A-Za-z0-9_])/(?:home|Users)/([^/\s"'`\p{Han}]+))'''
+
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''(?i)(?:Users|home)[\\/](?:<HOME>|Public|Default|runner|ubuntu)(?:[\\/]|$)''',
+  ]

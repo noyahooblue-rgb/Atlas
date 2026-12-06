@@ -1,10 +1,12 @@
-"""relay pack / relay unpack：一键往返打包、脱敏拦截与一屏决策卡生成。
+"""relay pack / relay unpack：一键往返打包、gitleaks+自写双引擎脱敏拦截与一屏决策卡生成。
 
-- relay pack <outbox_dir> -o <bundle_zip> [--rules FILE] [--card-out FILE] [--meta FILE]
-  打包前强制执行脱敏扫描，命中任何红线立即拒绝打包并列出 file:line（退出码 1）；
-  扫描通过后生成确定性 zip 归档并同步生成行数受控的“一屏决策卡”。
-- relay unpack <bundle_zip> -o <inbox_dir> [--rules FILE]
-  先校验 zip 成员无路径穿越（Zip Slip 防护），解包到指定新目录后再执行脱敏复检。
+- relay pack <outbox_dir> -o <bundle_zip> [--rules FILE] [--gitleaks-bin PATH] [--gitleaks-config FILE] [--card-out FILE] [--meta FILE]
+  打包前强制执行 gitleaks（第一道）+ 自写规则（第二道）双引擎脱敏扫描：
+  * 机器上找不到 gitleaks 可执行程序时直接拒绝打包并提示（绝不悄悄退回只用自写规则放行）；
+  * 任一引擎命中红线立即拒绝打包并列出 file:line（退出码 1）；
+  * 扫描通过后生成确定性 zip 归档并同步生成行数受控的“一屏决策卡”。
+- relay unpack <bundle_zip> -o <inbox_dir> [--rules FILE] [--gitleaks-bin PATH] [--gitleaks-config FILE]
+  先校验 zip 成员无路径穿越（Zip Slip 防护），解包到指定新目录后再执行双引擎脱敏复检。
 """
 
 import json
@@ -77,14 +79,21 @@ def _load_meta_if_given(meta_path):
 
 
 def run_relay_pack(outbox_dir, output_zip, rules_path, card_out, meta_path,
-                   max_card_lines, as_json, out_fn):
+                   max_card_lines, as_json, out_fn,
+                   gitleaks_bin=None, gitleaks_config=None):
     if not os.path.isdir(outbox_dir):
         raise PrecheckError("outbox 目录不存在：%s" % outbox_dir)
     if os.path.exists(output_zip):
         raise PrecheckError("输出打包文件已存在（只允许写新文件）：%s" % output_zip)
 
     rules = load_redline_rules(rules_path)
-    file_count, hits = scan_directory(outbox_dir, rules=rules)
+    file_count, hits = scan_directory(
+        outbox_dir,
+        rules=rules,
+        require_gitleaks=True,
+        gitleaks_bin=gitleaks_bin,
+        gitleaks_config=gitleaks_config,
+    )
 
     if hits:
         payload = {
@@ -146,7 +155,8 @@ def run_relay_pack(outbox_dir, output_zip, rules_path, card_out, meta_path,
     return 0
 
 
-def run_relay_unpack(bundle_zip, inbox_dir, rules_path, as_json, out_fn):
+def run_relay_unpack(bundle_zip, inbox_dir, rules_path, as_json, out_fn,
+                     gitleaks_bin=None, gitleaks_config=None):
     if not os.path.isfile(bundle_zip):
         raise PrecheckError("打包文件不存在：%s" % bundle_zip)
     if os.path.exists(inbox_dir) and os.listdir(inbox_dir):
@@ -177,7 +187,13 @@ def run_relay_unpack(bundle_zip, inbox_dir, rules_path, as_json, out_fn):
         raise PrecheckError("无效的 zip 文件 %s：%s" % (bundle_zip, exc))
 
     rules = load_redline_rules(rules_path)
-    file_count, hits = scan_directory(inbox_abs, rules=rules)
+    file_count, hits = scan_directory(
+        inbox_abs,
+        rules=rules,
+        require_gitleaks=True,
+        gitleaks_bin=gitleaks_bin,
+        gitleaks_config=gitleaks_config,
+    )
 
     payload = {
         "command": "relay unpack",

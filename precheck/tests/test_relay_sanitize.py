@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
 from precheck.cli import main as cli_main
+from precheck.gitleaks_engine import scan_texts_with_gitleaks
 from precheck.sanitize import scan_text
 
 
@@ -249,6 +250,62 @@ class RelaySanitizeTests(unittest.TestCase):
             self.assertEqual(rc3, 0, err3)
             self.assertTrue(os.path.isfile(os.path.join(inbox, "decision-card.md")))
 
+
+
+    def test_rework3_wrapped_variants_both_engines(self):
+        wrapped_positives = [
+            ("midline_kv", "detail: xxx.pass: MyRealPass99"),
+            ("midline_captcha", "detail=captcha_key: cap_998877"),
+            ("mixed_case_pass", "Db.PasS=RealPass88"),
+            ("mixed_case_captcha", "CapTchA_kEy: CapVal77"),
+            ("mixed_case_token", "RefResH_tOkeN=TokVal6655"),
+            ("json_escaped_quotes", r'{"msg": "db.pass: \"RealJsonPass99\""}'),
+            ("csv_doubled_quotes", '1,"detail: admin_pwd=""CsvPass88""",ok'),
+            ("url_encoded_kv", "payload=db.pass%3A%20%22UrlPass77%22"),
+            ("unicode_escaped_kv", r"\u0064\u0062\u002e\u0070\u0061\u0073\u0073\u003a\u0020RealUniPass66"),
+            ("two_line_staff", "员工编号\nE90231"),
+            ("two_line_pass", "db_pass\nword=TwoLinePass55"),
+            ("mixed_case_en_name", "owner: oWen exAmpLe"),
+        ]
+        for tag, txt in wrapped_positives:
+            gl_hits = scan_texts_with_gitleaks([(tag + ".md", txt)], require_gitleaks=True)
+            self.assertGreater(len(gl_hits), 0, "gitleaks 引擎漏检包裹变形 %s: %s" % (tag, txt))
+            py_hits = scan_text(txt, tag + ".md")
+            self.assertGreater(len(py_hits), 0, "自写第二道漏检包裹变形 %s: %s" % (tag, txt))
+
+        # 已脱敏占位值（如 <redacted>、***）仍保持不误报
+        for ph in ("密码: <redacted>", "token: ***", "db.pass: <SECRET>"):
+            self.assertEqual(len(scan_texts_with_gitleaks([("ph.md", ph)], require_gitleaks=True)), 0, ph)
+            self.assertEqual(len(scan_text(ph, "ph.md")), 0, ph)
+
+    def test_gitleaks_line_mapping_accuracy(self):
+        doc = "\n".join([
+            "第一行安全说明，仅监听 LOOPBACK。",
+            '第二行 {"msg": "db.pass: \"MappedPass99\""}',
+            "第三行安全内容。",
+            "第四行普通说明。",
+            "员工编号",
+            "E90888",
+            "第七行结束。",
+        ])
+        hits = scan_texts_with_gitleaks([("mapped.md", doc)], require_gitleaks=True)
+        hit_lines = {h["line"] for h in hits}
+        self.assertIn(2, hit_lines, hits)
+        self.assertIn(5, hit_lines, hits)
+        self.assertNotIn(1, hit_lines, hits)
+        self.assertNotIn(7, hit_lines, hits)
+
+    def test_gitleaks_missing_refuses_relay_pack(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            outbox = os.path.join(td, "outbox")
+            _write(os.path.join(outbox, "clean.md"), "仅监听 LOOPBACK。\n")
+            bundle = os.path.join(td, "bundle.zip")
+            with mock.patch("precheck.gitleaks_engine.find_gitleaks_binary", return_value=None):
+                rc, _, err = _run_cli(["relay", "pack", outbox, "-o", bundle])
+            self.assertEqual(rc, 2)
+            self.assertIn("gitleaks", err)
+            self.assertFalse(os.path.exists(bundle))
 
 if __name__ == "__main__":
     unittest.main()
