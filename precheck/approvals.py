@@ -4,9 +4,13 @@
 - 批准号必须匹配 ^D-\\d{3,}$。
 - 正文哈希严格两步规范化：去 UTF-8 BOM、统一 CRLF -> LF（剥离审批块后计算）。
   除此之外任何改动（包括空格、末尾空行、全角/半角标点）均视为正文变化，报“批准已作废”。
-- 审批块交叉核对：将文档内所有审批块（如 ```stage-approvals）内容做同样两步规范化
-  后计算 approval_block_sha256 记入台账并纳入 ledger_sha256 台账封印；
+- 审批块交叉核对：与正文剥离共用同一个围栏解析器（fingerprint.strip_fenced_blocks），
+  按同一套块起止行号提取文档内所有审批块（如 ```stage-approvals）计算 approval_block_sha256，
+  记入台账并纳入 ledger_sha256 台账封印（防误改不防恶意）；
   复核时审批块任何一处被改、被删、或从无到有，均报“批准已作废”，原因写“审批块被改”。
+- 提交号真绑定：approve-verify 必须提供代码仓与规格仓提交号（--code-commit/--code-repo 及
+  --spec-commit/--spec-repo），缺省或非法均非零退出并报“未核对提交绑定”；提交号须为 7-40 位
+  十六进制，前缀匹配要求较短一方不少于 7 位。
 - 批准绑定文件路径：文件改名或移动即原路径缺失，报“批准已作废”。
 - 台账本身登记字段（批准号、批准人、日期、双仓提交号、文档哈希等）被改，报“台账被改”。
 """
@@ -20,7 +24,7 @@ from datetime import date
 
 from .diffstat import _git_env
 from .errors import PrecheckError
-from .fingerprint import read_file_bytes
+from .fingerprint import read_file_bytes, strip_fenced_blocks
 from .gate_lint import (
     DEFAULT_APPROVAL_FENCES,
     compute_body_sha256,
@@ -31,50 +35,44 @@ from .util import to_posix
 
 APPROVAL_ID_RE = re.compile(r"^D-\d{3,}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+MIN_COMMIT_PREFIX_LEN = 7
 LEDGER_KIND = "precheck-approvals"
 LEDGER_VERSION = 2
 
-_FENCE_OPEN_RE = re.compile(r"^(\s{0,3})(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
-
 
 def extract_approval_blocks_normalized(data, strip_fenced=DEFAULT_APPROVAL_FENCES):
-    """提取文档中所有指定审批围栏块内容，执行两步规范化（去 BOM + CRLF->LF），返回规范字节串。"""
+    """使用与正文剥离相同的 strip_fenced_blocks 解析器提取审批块并规范化，返回 (字节串, 块数)。"""
     norm = normalize_body_two_step(data)
-    target_names = set(x.strip().lower() for x in (strip_fenced or ()) if x and x.strip())
-    if not target_names:
+    fences = [x.strip() for x in (strip_fenced or ()) if x and x.strip()]
+    if not fences:
         return b"", 0
-    text = norm.decode("utf-8", errors="surrogateescape")
-    lines = text.split("\n")
-    blocks = []
-    in_block = False
-    fence_char = ""
-    fence_len = 0
-    current = []
-
-    for line in lines:
-        if not in_block:
-            m = _FENCE_OPEN_RE.match(line)
-            if m and m.group(3).strip().lower() in target_names:
-                in_block = True
-                fence_char = m.group(2)[0]
-                fence_len = len(m.group(2))
-                current = [line]
-        else:
-            current.append(line)
-            stripped = line.strip()
-            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
-                blocks.append("\n".join(current))
-                in_block = False
-                current = []
-    if in_block:
-        raise PrecheckError("文档中存在未闭合的审批围栏块")
-    joined = "\n\n".join(blocks).encode("utf-8", errors="surrogateescape")
-    return joined, len(blocks)
+    _body, blocks, _kept = strip_fenced_blocks(norm, fences)
+    lines = norm.split(b"\n")
+    extracted = []
+    for blk in blocks:
+        start_idx = blk["start_line"] - 1
+        end_idx = blk["end_line"]
+        extracted.append(b"\n".join(lines[start_idx:end_idx]))
+    joined = b"\n\n".join(extracted)
+    return joined, len(extracted)
 
 
 def compute_approval_block_sha256(data, strip_fenced=DEFAULT_APPROVAL_FENCES):
     block_bytes, count = extract_approval_blocks_normalized(data, strip_fenced=strip_fenced)
     return hashlib.sha256(block_bytes).hexdigest(), count
+
+
+def _commit_matches(cur_sha, rec_sha):
+    """核对两个提交号是否一致或合法前缀匹配（均须匹配 7-40 位十六进制且较短方 >= 7 位）。"""
+    if not cur_sha or not rec_sha:
+        return False
+    a = cur_sha.strip().lower()
+    b = rec_sha.strip().lower()
+    if not COMMIT_SHA_RE.match(a) or not COMMIT_SHA_RE.match(b):
+        return False
+    if min(len(a), len(b)) < MIN_COMMIT_PREFIX_LEN:
+        return False
+    return a == b or a.startswith(b) or b.startswith(a)
 
 
 def _validate_base_dir(base):
@@ -220,6 +218,40 @@ def run_approve_record(ledger_path, doc_paths, approval_id, approver,
     return 0
 
 
+def _check_single_commit_binding(kind_label, commit_arg, repo_arg, rec_sha, reasons):
+    """核对单仓（代码仓/规格仓）提交绑定，缺失或非法时记录“未核对提交绑定”。"""
+    raw_commit = commit_arg.strip() if isinstance(commit_arg, str) else None
+    if raw_commit:
+        cur_sha = raw_commit.lower()
+    elif repo_arg:
+        cur_sha = _resolve_repo_head(repo_arg).lower()
+    else:
+        reasons.append({
+            "type": "%s_commit_unchecked" % kind_label,
+            "label": "未核对提交绑定",
+            "detail": "未提供当前%s提交号（需传 --%s-commit 或 --%s-repo），未核对提交绑定"
+                      % ("代码仓" if kind_label == "code" else "规格仓", kind_label, kind_label),
+        })
+        return
+
+    if not COMMIT_SHA_RE.match(cur_sha):
+        reasons.append({
+            "type": "%s_commit_invalid" % kind_label,
+            "label": "未核对提交绑定",
+            "detail": "%s提交号格式非法（须为 7-40 位十六进制，收到 %r），未核对提交绑定"
+                      % ("代码仓" if kind_label == "code" else "规格仓", cur_sha),
+        })
+        return
+
+    if not _commit_matches(cur_sha, rec_sha):
+        reasons.append({
+            "type": "%s_commit_changed" % kind_label,
+            "label": "批准已作废",
+            "detail": "%s提交号已变化（批准时 %s，当前 %s）"
+                      % ("代码仓" if kind_label == "code" else "规格仓", rec_sha[:12], cur_sha[:12]),
+        })
+
+
 def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
                        code_repo, spec_repo, output_path, as_json, out_fn):
     try:
@@ -255,24 +287,11 @@ def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
             "detail": "批准号不符合 D-\\d{3,} 规范：%r" % (record.get("approval_id"),),
         })
 
-    # 2. 双仓提交号核对
-    cur_code = code_commit.lower() if code_commit else (_resolve_repo_head(code_repo).lower() if code_repo else None)
-    cur_spec = spec_commit.lower() if spec_commit else (_resolve_repo_head(spec_repo).lower() if spec_repo else None)
+    # 2. 双仓提交号强绑定核对（不可缺省、不可短前缀绕过）
     rec_code = str(record.get("code_commit", "")).lower()
     rec_spec = str(record.get("spec_commit", "")).lower()
-
-    if cur_code and not (cur_code == rec_code or cur_code.startswith(rec_code) or rec_code.startswith(cur_code)):
-        reasons.append({
-            "type": "code_commit_changed",
-            "label": "批准已作废",
-            "detail": "代码仓提交号已变化（批准时 %s，当前 %s）" % (rec_code[:12], cur_code[:12]),
-        })
-    if cur_spec and not (cur_spec == rec_spec or cur_spec.startswith(rec_spec) or rec_spec.startswith(cur_spec)):
-        reasons.append({
-            "type": "spec_commit_changed",
-            "label": "批准已作废",
-            "detail": "规格仓提交号已变化（批准时 %s，当前 %s）" % (rec_spec[:12], cur_spec[:12]),
-        })
+    _check_single_commit_binding("code", code_commit, code_repo, rec_code, reasons)
+    _check_single_commit_binding("spec", spec_commit, spec_repo, rec_spec, reasons)
 
     # 3. 逐文件校验路径存在性、正文哈希、审批块交叉核对哈希
     fences = record.get("strip_fenced", list(DEFAULT_APPROVAL_FENCES))
@@ -329,7 +348,15 @@ def run_approve_verify(ledger_path, base_dir, code_commit, spec_commit,
         doc_results.append({"path": rel, "status": "ok" if doc_ok else "changed"})
 
     valid = len(reasons) == 0
-    status_label = "有效" if valid else ("台账被改" if ledger_tampered else "批准已作废")
+    if valid:
+        status_label = "有效"
+    elif ledger_tampered:
+        status_label = "台账被改"
+    elif any(r["label"] == "批准已作废" for r in reasons):
+        status_label = "批准已作废"
+    else:
+        status_label = "未核对提交绑定"
+
     payload = {
         "command": "approve-verify",
         "ledger": to_posix(os.path.abspath(ledger_path)),

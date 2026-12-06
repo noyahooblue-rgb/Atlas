@@ -224,5 +224,89 @@ class RedlineGuardTests(unittest.TestCase):
             self.assertEqual(rec["rule_id"], "GIT_WRITE")
 
 
+
+    # --- 必须改 6：默认写分类（除显式只读工具外，带 path 的工具均按写操作受控） ---
+    def test_default_write_classification_blocks_common_and_unknown_tools(self):
+        cfg = {
+            "approved_files": ["specs/demo/req.md"],
+            "declared_files": ["src/DemoService.java"],
+        }
+        write_like_tools = [
+            "fs_write", "str_replace", "fs_append", "write", "edit",
+            "MultiEdit", "replace_in_file", "create", "update_file", "custom_agent_tool",
+        ]
+        for tool in write_like_tools:
+            res_app = evaluate_tool_call({"tool": tool, "path": "specs/demo/req.md"}, cfg)
+            self.assertEqual(res_app["decision"], "block", "漏拦已批准文件(%s): %r" % (tool, res_app))
+            self.assertEqual(res_app["rule_id"], "APPROVED_FILE_WRITE")
+
+            res_undec = evaluate_tool_call({"tool": tool, "path": "src/Other.java"}, cfg)
+            self.assertEqual(res_undec["decision"], "block", "漏拦未声明文件(%s): %r" % (tool, res_undec))
+            self.assertEqual(res_undec["rule_id"], "UNDECLARED_FILE_WRITE")
+
+        for ro_tool in ("read_file", "read", "view_file", "view", "list_dir", "grep", "search"):
+            res_ro = evaluate_tool_call({"tool": ro_tool, "path": "specs/demo/req.md"}, cfg)
+            self.assertEqual(res_ro["decision"], "allow", "误拦只读工具(%s): %r" % (ro_tool, res_ro))
+
+    # --- 必须改 7：路径大小写/尾点空格/NTFS ADS + 补齐 shell 写命令 + cd 前缀 + git 包装/子 shell ---
+    def test_approved_path_case_trailing_dots_spaces_and_ntfs_ads_blocked(self):
+        cfg = {"approved_files": ["specs/demo/req.md"]}
+        variants = [
+            "specs/demo/REQ.MD",
+            "SPECS/DEMO/Req.Md",
+            "specs/demo/req.md.",
+            "specs/demo/req.md ",
+            "specs/demo/req.md::$DATA",
+            "specs/demo/req.md:hidden",
+        ]
+        for p in variants:
+            res = evaluate_tool_call({"tool": "fs_write", "path": p}, cfg)
+            self.assertEqual(res["decision"], "block", "漏拦路径变形: %r -> %r" % (p, res))
+            self.assertEqual(res["rule_id"], "APPROVED_FILE_WRITE")
+
+    def test_shell_write_commands_and_cd_prefix_blocked(self):
+        cfg = {"approved_files": ["specs/demo/req.md"]}
+        write_cmds = [
+            "sed -i 's/a/b/' specs/demo/req.md",
+            "sed -i.bak 's/a/b/' specs/demo/req.md",
+            "perl -pi -e 's/a/b/' specs/demo/req.md",
+            "python3 -c \"open('specs/demo/req.md', 'w').write('x')\"",
+            "python -c \"from pathlib import Path; Path('specs/demo/req.md').write_text('x')\"",
+            "truncate -s 0 specs/demo/req.md",
+            "dd if=/dev/zero of=specs/demo/req.md bs=1 count=1",
+            "install -m 644 tmp.md specs/demo/req.md",
+            "rsync -a tmp.md specs/demo/req.md",
+            "ln -sf tmp.md specs/demo/req.md",
+            "chmod 666 specs/demo/req.md",
+            "curl -o specs/demo/req.md http://example.invalid/a",
+            "wget -O specs/demo/req.md http://example.invalid/a",
+            "[IO.File]::WriteAllText('specs/demo/req.md', 'hack')",
+            "cd specs/demo && echo hi >> req.md",
+            "cd specs/demo && sed -i 's/a/b/' req.md",
+            "cd /tmp && echo hi > out.txt",
+        ]
+        for cmd in write_cmds:
+            res = evaluate_tool_call({"tool": "run_command", "command": cmd}, cfg)
+            self.assertEqual(res["decision"], "block", "漏拦 shell 写绕过: %s -> %r" % (cmd, res))
+
+    def test_git_wrappers_and_subshells_blocked(self):
+        wrapped_git_cmds = [
+            "time git push origin main",
+            "nohup git commit -m x",
+            "timeout 10 git reset --hard",
+            "timeout -k 5 10s git push",
+            "nice -n 5 git add .",
+            "command git push",
+            "xargs -n 1 git add",
+            "exec git commit -m x",
+            "(git push origin main)",
+            "{ git commit -m x; }",
+            "{ echo ok; git push; }",
+        ]
+        for cmd in wrapped_git_cmds:
+            res = evaluate_tool_call({"tool": "run_command", "command": cmd})
+            self.assertEqual(res["decision"], "block", "漏拦 git 包装/子 shell 绕过: %s -> %r" % (cmd, res))
+            self.assertEqual(res["rule_id"], "GIT_WRITE")
+
 if __name__ == "__main__":
     unittest.main()

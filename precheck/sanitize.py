@@ -701,7 +701,19 @@ def scan_text(text, rel_path, rules=None):
                 if sub.strip():
                     _add_hits(_scan_single_string(sub, rel_path, lineno, "base64_decode", compiled))
 
-    # 通道 9：相邻行拼接（检测被换行拆断的敏感项，报起始行号，仅接受跨越行边界的命中）
+    # 通道 9：相邻行拼接（检测被换行拆断的敏感项，报起始行号，仅接受跨越行边界的命中；
+    # 若该行或下一行已在单行通道命中同一规则，则去重不再重复报 line_join）
+    single_line_seen = set(seen)
+
+    def _add_join_hits(new_hits):
+        for h in new_hits:
+            if (h["line"], h["rule_id"]) in single_line_seen or (h["line"] + 1, h["rule_id"]) in single_line_seen:
+                continue
+            key = (h["line"], h["rule_id"])
+            if key not in seen:
+                seen.add(key)
+                hits.append(h)
+
     for idx in range(len(lines) - 1):
         lineno = idx + 1
         left = normalize_line_unified(lines[idx]).rstrip()
@@ -710,7 +722,7 @@ def scan_text(text, rel_path, rules=None):
             continue
         left_clean = left[:-1].rstrip() if left.endswith("\\") else left
         joined_direct = left_clean + right
-        _add_hits(
+        _add_join_hits(
             _scan_single_string(
                 joined_direct,
                 rel_path,
@@ -721,7 +733,7 @@ def scan_text(text, rel_path, rules=None):
             )
         )
         joined_space = left_clean + " " + right
-        _add_hits(
+        _add_join_hits(
             _scan_single_string(
                 joined_space,
                 rel_path,
@@ -736,43 +748,114 @@ def scan_text(text, rel_path, rules=None):
                 b64_norm = unicodedata.normalize("NFKC", ZERO_WIDTH_RE.sub("", b64_text))
                 for sub in b64_norm.replace("\r\n", "\n").split("\n"):
                     if sub.strip():
-                        _add_hits(_scan_single_string(sub, rel_path, lineno, "base64_decode", compiled))
+                        _add_join_hits(_scan_single_string(sub, rel_path, lineno, "base64_decode", compiled))
 
     hits.sort(key=lambda x: (x["line"], x["rule_id"]))
     return hits
 
 
-def scan_directory(
+# 仅放行显式后缀白名单里的真二进制静态资源；其他任何含 NUL 字节的文件一律拒绝跳过
+DEFAULT_ALLOWED_BINARY_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+})
+
+
+def decode_file_for_scan(raw, rel_path, allowed_binary_exts=None):
+    """按 BOM（UTF-16LE/BE、UTF-8-SIG）-> UTF-8 -> GBK/GB18030 解码文本；
+    仅放行显式白名单后缀的真二进制，其他含 NUL 或不可解码文件返回拒绝标记。
+
+    返回 (text_or_none, status):
+      - status in ("utf-16-le", "utf-16-be", "utf-8-sig", "utf-8", "gbk", "gb18030"): 成功解码为文本
+      - status == "allowed_binary": 显式白名单内的真二进制资源
+      - status == "rejected_binary": 含 NUL 字节且不在白名单，必须拒绝
+      - status == "undecodable": 非法编码且无法按 UTF-8/GBK/GB18030 解码，必须拒绝
+    """
+    exts = DEFAULT_ALLOWED_BINARY_EXTS if allowed_binary_exts is None else frozenset(
+        x.lower() if x.startswith(".") else "." + x.lower() for x in allowed_binary_exts
+    )
+
+    # 1. BOM 识别（UTF-16LE / UTF-16BE / UTF-8-SIG）
+    if raw.startswith(b"\xff\xfe") and not raw.startswith(b"\xff\xfe\x00\x00"):
+        try:
+            return raw.decode("utf-16"), "utf-16-le"
+        except UnicodeDecodeError:
+            return None, "rejected_binary"
+    if raw.startswith(b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16"), "utf-16-be"
+        except UnicodeDecodeError:
+            return None, "rejected_binary"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            text = raw.decode("utf-8-sig")
+            if "\x00" in text:
+                ext = os.path.splitext(rel_path)[1].lower()
+                return (None, "allowed_binary") if ext in exts else (None, "rejected_binary")
+            return text, "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+
+    # 2. 含 NUL 字节（非 UTF-16 BOM）：仅放行显式后缀白名单里的真二进制
+    if b"\x00" in raw:
+        ext = os.path.splitext(rel_path)[1].lower()
+        if ext in exts:
+            return None, "allowed_binary"
+        return None, "rejected_binary"
+
+    # 3. 严格 UTF-8 -> 回退 GBK -> 回退 GB18030（绝不用 errors="replace" 悄悄吞乱码）
+    for enc in ("utf-8", "gbk", "gb18030"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return None, "undecodable"
+
+
+def scan_directory_detailed(
     target_dir,
     rules=None,
     require_gitleaks=False,
     gitleaks_bin=None,
     gitleaks_config=None,
 ):
-    """递归扫描目录下所有文本文件，返回 (扫描文件数, 命中列表)。
-
-    当 require_gitleaks=True 时：
-      - 第一道调用固定版本 gitleaks + gitleaks-extra.toml + 前置还原层（找不到 gitleaks 直接报错拒绝）；
-      - 第二道调用自写规则 scan_text，两边任一命中即拦截。
-    """
+    """递归扫描目录下所有文件，返回完整扫描集合与命中列表；绝不悄悄跳过未知二进制或乱码文件。"""
     if not os.path.isdir(target_dir):
         raise PrecheckError("扫描目录不存在：%s" % target_dir)
     cfg = rules or load_redline_rules()
+    allowed_binary_exts = cfg.get("allowed_binary_extensions")
+
+    all_files = []
+    scanned_files = []
+    allowed_binary_files = []
+    rejected_files = []
     file_texts = []
+
     for root, dirs, files in os.walk(target_dir):
         dirs.sort()
         for name in sorted(files):
             full = os.path.join(root, name)
             rel = to_posix(os.path.relpath(full, target_dir))
+            all_files.append(rel)
             try:
                 with open(full, "rb") as fh:
                     raw = fh.read()
             except OSError as exc:
                 raise PrecheckError("无法读取文件 %s：%s" % (full, exc))
-            if b"\x00" in raw[:8192]:
-                continue
-            text = raw.decode("utf-8", errors="replace")
-            file_texts.append((rel, text))
+
+            text, status = decode_file_for_scan(raw, rel, allowed_binary_exts=allowed_binary_exts)
+            if status == "allowed_binary":
+                allowed_binary_files.append(rel)
+            elif status in ("rejected_binary", "undecodable"):
+                rejected_files.append("%s（%s）" % (rel, "含NUL非白名单文件" if status == "rejected_binary" else "无法按UTF-8/GBK解码"))
+            else:
+                scanned_files.append(rel)
+                file_texts.append((rel, text))
+
+    if rejected_files:
+        raise PrecheckError(
+            "存在无法扫描的文件（拒绝悄悄跳过）：%s" % ", ".join(rejected_files)
+        )
 
     all_hits = []
     if require_gitleaks:
@@ -788,4 +871,32 @@ def scan_directory(
         all_hits.extend(scan_text(text, rel, rules=cfg))
 
     all_hits.sort(key=lambda x: (x["file"], x["line"], x["rule_id"]))
-    return len(file_texts), all_hits
+    return {
+        "all_files": all_files,
+        "scanned_files": scanned_files,
+        "allowed_binary_files": allowed_binary_files,
+        "hits": all_hits,
+    }
+
+
+def scan_directory(
+    target_dir,
+    rules=None,
+    require_gitleaks=False,
+    gitleaks_bin=None,
+    gitleaks_config=None,
+):
+    """递归扫描目录下所有文本文件，返回 (扫描文件数, 命中列表)。
+
+    当 require_gitleaks=True 时：
+      - 第一道调用固定版本 gitleaks + gitleaks-extra.toml + 前置还原层（找不到 gitleaks 直接报错拒绝）；
+      - 第二道调用自写规则 scan_text，两边任一命中即拦截。
+    """
+    res = scan_directory_detailed(
+        target_dir,
+        rules=rules,
+        require_gitleaks=require_gitleaks,
+        gitleaks_bin=gitleaks_bin,
+        gitleaks_config=gitleaks_config,
+    )
+    return len(res["scanned_files"]), res["hits"]

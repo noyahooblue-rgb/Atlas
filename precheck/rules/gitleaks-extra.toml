@@ -4,10 +4,10 @@ title = "precheck gitleaks extra rules"
 useDefault = true
 
 [allowlist]
-description = "Global allowlist for explicit redacted placeholders and safe synthetic markers"
-regexTarget = "match"
+description = "Global allowlist for explicit redacted placeholders and safe synthetic markers (anchored)"
+regexTarget = "secret"
 regexes = [
-  '''(?i)(?:<redacted>|<secret>|<token>|<user>|<home>|<password>|<placeholder>|<masked>|\*\*\*|REDACTED|LOOPBACK)''',
+  '''(?i)^(?:<redacted>|<secret>|<token>|<user>|<home>|<password>|<placeholder>|<masked>|\*\*\*|REDACTED|LOOPBACK)$''',
 ]
 
 [[rules]]
@@ -104,6 +104,13 @@ id = "precheck-internal-hostname"
 description = "Internal/external FQDN hostname (supports Chinese-adjacent text)"
 regex = '''(?i)(?:^|[^A-Za-z0-9_./@-])([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?:internal|corp|local|lan|intranet|intra|bank|com|cn|net|org|io|dev|gov|edu|cloud|svc|cluster|biz|info|co|uk|sg|hk))(?:[^A-Za-z0-9_-]|$)'''
 secretGroup = 1
+
+  [[rules.allowlists]]
+  regexTarget = "secret"
+  regexes = [
+    '''(?i)^(?:logger|log|self|this|super|system|console|math|json|object|string|arrays|collections|objects|files|paths|sys|os|io|java|javax|jakarta|org\.junit|org\.mockito|org\.springframework|com\.demo)\.''',
+    '''(?i)\.(?:java|py|js|ts|md|txt|json|xml|yml|yaml|toml|properties|html|css|sql|sh|bat|ps1|log|csv|zip|jar|class|png|jpg|svg)$''',
+  ]
 
 [[rules]]
 id = "precheck-user-path"

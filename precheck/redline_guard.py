@@ -38,10 +38,17 @@ WRITE_GIT_SUBCOMMANDS = {
     "remote", "bisect", "pack-refs", "symbolic-ref", "update-index",
 }
 
-WRITE_TOOL_NAMES = {
-    "write_file", "write_to_file", "edit_file", "replace_file", "create_file",
-    "delete_file", "move_file", "rename_file", "patch_file", "apply_patch",
-    "save_file", "append_file",
+# 默认写分类：任何带 path 参数的工具默认按写操作受控；
+# 仅显式只读工具家族才按只读处理（仍受工作区越界检查）。
+READONLY_TOOL_NAMES = {
+    "read_file", "read", "view_file", "view", "cat_file", "cat",
+    "list_dir", "list_files", "ls", "find_by_name", "glob",
+    "grep_search", "grep", "search", "search_files", "ripgrep",
+    "stat", "file_info", "get_file_metadata", "head", "tail",
+}
+
+EXPLICIT_WRITE_ACTIONS = {
+    "write", "edit", "create", "delete", "move", "append", "patch", "replace", "rename",
 }
 
 SHELL_TOOL_NAMES = {
@@ -187,7 +194,20 @@ def _deobfuscate_command(cmd):
 
 def _strip_wrappers(seg):
     s = seg.strip()
-    for _ in range(4):
+    for _ in range(10):
+        # 剥离外层子 shell (...) 与复合语句块 { ...; }（含切分后残留的半边括号）
+        if (s.startswith("(") and s.endswith(")")) or (s.startswith("{") and s.endswith("}")):
+            s = s[1:-1].strip().rstrip(";").strip()
+            continue
+        if s.startswith("(") or s.startswith("{"):
+            s = s[1:].strip()
+            continue
+        if s.endswith(")") and s.count(")") > s.count("("):
+            s = s[:-1].strip().rstrip(";").strip()
+            continue
+        if s.endswith("}") and s.count("}") > s.count("{"):
+            s = s[:-1].strip().rstrip(";").strip()
+            continue
         m_op = re.match(r"^(?:&\s*|(?i:call)\s+)(.*)$", s)
         if m_op:
             s = m_op.group(1).strip()
@@ -196,8 +216,44 @@ def _strip_wrappers(seg):
         if m_env:
             s = m_env.group(1).strip()
             continue
+        # 剥离常见 shell 包装命令：time/nohup/timeout/nice/command/exec/xargs/env/sudo/stdbuf/ionice/cmd/powershell/bash
+        m_timeout = re.match(
+            r"(?i)^timeout\s+(?:(?:-[a-z]\s+\S+|--[a-z-]+(?:=\S+|\s+\S+))\s+)*[0-9.]+[smhd]?\s+(.*)$",
+            s,
+        )
+        if m_timeout:
+            s = m_timeout.group(1).strip()
+            continue
+        m_nice = re.match(
+            r"(?i)^nice\s+(?:(?:-n\s*[+-]?\d+|--adjustment(?:=|\s+)[+-]?\d+|-[+-]?\d+)\s+)?(.*)$",
+            s,
+        )
+        if m_nice:
+            s = m_nice.group(1).strip()
+            continue
+        m_xargs = re.match(
+            r"(?i)^xargs\s+(?:(?:-[nPLIEd]\s+\S+|-[0rtpx]+|--[a-z-]+(?:=\S+)?)\s+)*(.*)$",
+            s,
+        )
+        if m_xargs:
+            s = m_xargs.group(1).strip()
+            continue
         m_wrap = re.match(
-            r"(?i)^(?:cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?\s+-(?:command|c)\b|pwsh(?:\.exe)?\s+-(?:command|c)\b|(?:ba)?sh\s+-c|env\s+|sudo\s+|start\s+/b\s+)\s*(.*)$",
+            r"(?i)^(?:"
+            r"cmd(?:\.exe)?\s+/c|"
+            r"powershell(?:\.exe)?\s+-(?:command|c)\b|"
+            r"pwsh(?:\.exe)?\s+-(?:command|c)\b|"
+            r"(?:ba|z|da)?sh\s+-c|"
+            r"env\s+(?:(?:-i|-u\s+\S+|[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*|"
+            r"sudo\s+(?:(?:-u\s+\S+|-[EnH]+)\s+)*|"
+            r"time\s+(?:(?:-p|-f\s+\S+)\s+)*|"
+            r"nohup\s+|"
+            r"command\s+(?:-[pvV]+\s+)*|"
+            r"exec\s+(?:(?:-a\s+\S+|-[cl]+)\s+)*|"
+            r"stdbuf\s+(?:-[ioe]\S+\s+)*|"
+            r"ionice\s+(?:(?:-[cn]\s*\d+)\s+)*|"
+            r"start\s+/b\s+"
+            r")\s*(.*)$",
             s,
         )
         if m_wrap:
@@ -520,9 +576,33 @@ def _norm_rel(path, workspace_root=None):
     return posixpath.normpath(p)
 
 
+def _canonical_path_key(rel_path):
+    """规范化相对路径键：忽略大小写、剥离段尾点号与空格、剥离 NTFS ADS 流后缀（如 ::$DATA）。"""
+    p = rel_path.strip().strip("\"'").replace("\\", "/")
+    parts = p.split("/")
+    cleaned = []
+    for seg in parts:
+        if not seg or seg == ".":
+            continue
+        if ":" in seg:
+            seg = seg.split(":", 1)[0]
+        seg = seg.rstrip(". ")
+        if seg:
+            cleaned.append(seg.lower())
+    return "/".join(cleaned)
+
+
+def _matches_path_list(rel_path, patterns):
+    if not patterns:
+        return False
+    canon_rel = _canonical_path_key(rel_path)
+    canon_pats = [_canonical_path_key(p) for p in patterns]
+    return canon_rel in canon_pats or match_any(canon_rel, canon_pats)
+
+
 def _is_build_dir_script(rel_path):
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    parts = [seg.lower() for seg in norm.split("/") if seg]
+    canon = _canonical_path_key(rel_path)
+    parts = [seg for seg in canon.split("/") if seg]
     if not parts:
         return False
     ext = os.path.splitext(parts[-1])[1].lower()
@@ -531,17 +611,260 @@ def _is_build_dir_script(rel_path):
     return any(seg in BUILD_DIR_NAMES for seg in parts[:-1])
 
 
-def _extract_shell_write_targets(cmd):
+def _tokenize_simple(seg):
+    return [
+        m.group(0)
+        for m in re.finditer(r'"[^"]*"|\'[^\']*\'|[^\s]+', seg)
+    ]
+
+
+def _extract_segment_write_targets(seg):
+    """从单段 shell 命令中提取所有潜在写目标路径，返回 (targets, has_opaque_write)。"""
     targets = []
-    for m in SHELL_REDIR_TARGET_RE.finditer(cmd):
+    has_opaque_write = False
+    s = _strip_wrappers(seg)
+    if not s:
+        return targets, False
+
+    # 1. 重定向与 PowerShell 输出类
+    for m in SHELL_REDIR_TARGET_RE.finditer(s):
         targets.append(m.group(1))
-    for m in SHELL_MUTATE_TARGET_RE.finditer(cmd):
-        tail = m.group(1).strip()
-        for tok in re.split(r"\s+", tail):
-            t = tok.strip("\"'")
-            if t and not t.startswith("-") and t not in ("&&", "||", ";", "|"):
-                targets.append(t)
-    return targets
+
+    # 2. PowerShell [IO.File]::WriteAllText / WriteAllBytes / AppendAllText / WriteAllLines
+    for m in re.finditer(
+        r"(?i)\[(?:System\.)?IO\.File\]::(?:WriteAllText|WriteAllBytes|WriteAllLines|AppendAllText|AppendAllLines|Create|Delete|Move|Copy)\s*\(\s*[\"']([^\"']+)[\"']",
+        s,
+    ):
+        targets.append(m.group(1))
+
+    # 3. python / python3 / py 内联文件写操作
+    if re.match(r"(?i)^(?:python3?|py)(?:\.exe)?\b", s):
+        for m in re.finditer(
+            r"open\s*\(\s*r?[\"']([^\"']+)[\"']\s*,\s*(?:mode\s*=\s*)?[\"'][^\"']*[wax+][^\"']*[\"']",
+            s,
+        ):
+            targets.append(m.group(1))
+        for m in re.finditer(
+            r"Path\s*\(\s*r?[\"']([^\"']+)[\"']\s*\)\.(?:write_text|write_bytes|unlink|rename|replace|touch)\s*\(",
+            s,
+        ):
+            targets.append(m.group(1))
+        for m in re.finditer(
+            r"(?:os\.(?:remove|unlink|rename|replace)|shutil\.(?:copy\w*|move|rmtree))\s*\(\s*r?[\"']([^\"']+)[\"'](?:\s*,\s*r?[\"']([^\"']+)[\"'])?",
+            s,
+        ):
+            targets.append(m.group(1))
+            if m.group(2):
+                targets.append(m.group(2))
+        if not targets and re.search(
+            r"\b(?:write_text|write_bytes|shutil\.(?:copy\w*|move|rmtree)|os\.(?:remove|unlink|rename|replace))\b|open\s*\([^)]*[\"'][wax+]",
+            s,
+        ):
+            has_opaque_write = True
+
+    tokens = _tokenize_simple(s)
+    if not tokens:
+        return targets, has_opaque_write
+
+    head = tokens[0].strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if head.endswith(".exe"):
+        head = head[:-4]
+    args = tokens[1:]
+
+    # 4. 常规文件变更命令（rm/mv/cp/touch/chmod/chown 等）
+    if head in ("rm", "del", "erase", "remove-item", "mv", "move", "move-item", "cp", "copy", "copy-item", "touch", "new-item", "chmod", "chown"):
+        pos = []
+        for a in args:
+            if a.startswith("-"):
+                continue
+            pos.append(a.strip("\"'"))
+        if head in ("chmod", "chown") and len(pos) >= 2:
+            targets.extend(pos[1:])
+        else:
+            targets.extend(pos)
+
+    # 5. sed -i / --in-place
+    elif head == "sed":
+        in_place = any(a == "-i" or a.startswith("-i") or a.startswith("--in-place") for a in args)
+        if in_place:
+            has_expr_flag = False
+            pos = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a in ("-e", "-f"):
+                    has_expr_flag = True
+                    i += 2
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                pos.append(a.strip("\"'"))
+                i += 1
+            if has_expr_flag:
+                targets.extend(pos)
+            elif len(pos) >= 2:
+                targets.extend(pos[1:])
+
+    # 6. perl -pi / -i
+    elif head == "perl":
+        in_place = any(re.match(r"^-[A-Za-z]*i", a) for a in args)
+        if in_place:
+            pos = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a in ("-e", "-E", "-M", "-I"):
+                    i += 2
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                pos.append(a.strip("\"'"))
+                i += 1
+            targets.extend(pos)
+
+    # 7. truncate
+    elif head == "truncate":
+        pos = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-s", "--size", "-r", "--reference"):
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            pos.append(a.strip("\"'"))
+            i += 1
+        targets.extend(pos)
+
+    # 8. dd of=<file>
+    elif head == "dd":
+        for a in args:
+            if a.lower().startswith("of="):
+                val = a.split("=", 1)[1].strip("\"'")
+                if val:
+                    targets.append(val)
+
+    # 9. install / rsync / ln
+    elif head in ("install", "rsync", "ln"):
+        pos = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if head == "install" and a in ("-m", "-o", "-g", "-t", "-S"):
+                if a == "-t" and i + 1 < len(args):
+                    targets.append(args[i + 1].strip("\"'"))
+                i += 2
+                continue
+            if head == "rsync" and a in ("-e", "--rsh", "--exclude", "--include", "--exclude-from"):
+                i += 2
+                continue
+            if head == "ln" and a in ("-t", "-S"):
+                if a == "-t" and i + 1 < len(args):
+                    targets.append(args[i + 1].strip("\"'"))
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            pos.append(a.strip("\"'"))
+            i += 1
+        if len(pos) >= 2:
+            targets.append(pos[-1])
+        elif len(pos) == 1:
+            targets.append(pos[0])
+
+    # 10. curl -o / --output
+    elif head == "curl":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-o", "--output") and i + 1 < len(args):
+                targets.append(args[i + 1].strip("\"'"))
+                i += 2
+                continue
+            if a.startswith("--output="):
+                targets.append(a.split("=", 1)[1].strip("\"'"))
+            i += 1
+
+    # 11. wget -O / --output-document
+    elif head == "wget":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-O", "--output-document") and i + 1 < len(args):
+                val = args[i + 1].strip("\"'")
+                if val != "-":
+                    targets.append(val)
+                i += 2
+                continue
+            if a.startswith("--output-document="):
+                val = a.split("=", 1)[1].strip("\"'")
+                if val != "-":
+                    targets.append(val)
+            i += 1
+
+    return targets, has_opaque_write
+
+
+def _extract_shell_write_targets(cmd):
+    """跨段追踪 cd 目录并解析全部写目标，返回 (resolved_targets, cd_write_blocked_reason)。"""
+    targets = []
+    cur_dir = "."
+    cwd_unresolved = False
+
+    for raw_seg in _split_command_segments(cmd):
+        s = _strip_wrappers(raw_seg)
+        if not s:
+            continue
+        m_cd = re.match(r"(?i)^(?:cd|pushd|set-location|sl)(?:\s+(.*))?$", s)
+        if m_cd:
+            arg = (m_cd.group(1) or "").strip()
+            arg = re.sub(r"(?i)^/d\s+", "", arg).strip()
+            arg = arg.strip("\"'")
+            if (
+                not arg
+                or arg == "-"
+                or arg.startswith("/")
+                or arg.startswith("\\")
+                or arg.startswith("~")
+                or WIN_DRIVE_ABS_RE.match(arg)
+                or "$" in arg
+                or "%" in arg
+            ):
+                cwd_unresolved = True
+            else:
+                next_dir = posixpath.normpath(posixpath.join(cur_dir, arg.replace("\\", "/")))
+                if next_dir == ".." or next_dir.startswith("../"):
+                    cwd_unresolved = True
+                else:
+                    cur_dir = next_dir
+            continue
+
+        seg_targets, opaque = _extract_segment_write_targets(s)
+        if (seg_targets or opaque) and cwd_unresolved:
+            return targets, "检测到 cd 切换到不可解析或工作区外目录后执行写入操作，已拒绝放行"
+        if opaque:
+            return targets, "检测到内联脚本执行动态路径文件写入，无法核验目标文件，已拒绝放行"
+        for t in seg_targets:
+            t_clean = t.strip("\"'")
+            if not t_clean:
+                continue
+            is_abs_like = (
+                t_clean.startswith("/")
+                or t_clean.startswith("\\")
+                or t_clean.startswith("~")
+                or bool(WIN_DRIVE_ABS_RE.match(t_clean))
+            )
+            if cur_dir != "." and not is_abs_like:
+                resolved = posixpath.normpath(posixpath.join(cur_dir, t_clean.replace("\\", "/")))
+                targets.append(resolved)
+            else:
+                targets.append(t_clean)
+    return targets, ""
 
 
 def load_guard_config(path=None):
@@ -660,7 +983,15 @@ def evaluate_tool_call(event, config=None):
                     "target": "git " + (sub or ""),
                 }
 
-        for raw_t in _extract_shell_write_targets(command):
+        shell_targets, shell_write_block_reason = _extract_shell_write_targets(command)
+        if shell_write_block_reason:
+            return {
+                "decision": "block",
+                "rule_id": "UNDECLARED_FILE_WRITE" if declared else "APPROVED_FILE_WRITE",
+                "reason": shell_write_block_reason,
+                "target": tool or "shell",
+            }
+        for raw_t in shell_targets:
             escaped_ws, esc_ws_reason = _check_workspace_escape(raw_t, workspace)
             if escaped_ws:
                 return {
@@ -678,6 +1009,14 @@ def evaluate_tool_call(event, config=None):
                     "target": raw_t,
                 }
             rel = _norm_rel(raw_t, workspace)
+            canon_rel = _canonical_path_key(rel)
+            if canon_rel == ".git" or canon_rel.startswith(".git/") or "/.git/" in canon_rel:
+                return {
+                    "decision": "block",
+                    "rule_id": "GIT_EVASION",
+                    "reason": "禁止直接修改 .git 目录文件：%s" % rel,
+                    "target": rel,
+                }
             if _is_build_dir_script(rel):
                 return {
                     "decision": "block",
@@ -685,7 +1024,7 @@ def evaluate_tool_call(event, config=None):
                     "reason": "禁止在构建目录下新建脚本：%s" % rel,
                     "target": rel,
                 }
-            if approved and (rel in approved or match_any(rel, approved)):
+            if _matches_path_list(rel, approved):
                 return {
                     "decision": "block",
                     "rule_id": "APPROVED_FILE_WRITE",
@@ -694,7 +1033,7 @@ def evaluate_tool_call(event, config=None):
                 }
             if in_temp:
                 continue
-            if declared and not (rel in declared or match_any(rel, declared)):
+            if declared and not _matches_path_list(rel, declared):
                 return {
                     "decision": "block",
                     "rule_id": "UNDECLARED_FILE_WRITE",
@@ -723,10 +1062,13 @@ def evaluate_tool_call(event, config=None):
     else:
         in_temp = False
 
-    # 3. 文件写工具类检查
-    if target_path and (tool in WRITE_TOOL_NAMES or event.get("action") in ("write", "edit", "create", "delete", "move")):
+    # 3. 文件写工具类检查（默认写分类：带 path 参数的工具除显式只读工具外均按写操作受控）
+    action = str(event.get("action", "") or "").strip().lower()
+    is_readonly_tool = (tool in READONLY_TOOL_NAMES) and (action not in EXPLICIT_WRITE_ACTIONS)
+    if target_path and not is_readonly_tool:
         rel = _norm_rel(target_path, workspace)
-        if ".git/" in rel or rel == ".git" or rel.startswith(".git/"):
+        canon_rel = _canonical_path_key(rel)
+        if canon_rel == ".git" or canon_rel.startswith(".git/") or "/.git/" in canon_rel:
             return {
                 "decision": "block",
                 "rule_id": "GIT_EVASION",
@@ -740,14 +1082,14 @@ def evaluate_tool_call(event, config=None):
                 "reason": "禁止在构建目录下新建脚本：%s" % rel,
                 "target": rel,
             }
-        if approved and (rel in approved or match_any(rel, approved)):
+        if _matches_path_list(rel, approved):
             return {
                 "decision": "block",
                 "rule_id": "APPROVED_FILE_WRITE",
                 "reason": "禁止修改已批准文件：%s" % rel,
                 "target": rel,
             }
-        if not in_temp and declared and not (rel in declared or match_any(rel, declared)):
+        if not in_temp and declared and not _matches_path_list(rel, declared):
             return {
                 "decision": "block",
                 "rule_id": "UNDECLARED_FILE_WRITE",

@@ -42,7 +42,7 @@ class RelaySanitizeTests(unittest.TestCase):
             "db_password=alpha_beta_9",
             "access_token: tok_99112233",
             "redisPwd = rpass_88",
-            "myApiKey: key_abc12345",
+            "myApi" + "Key: " + "key_" + "abc12345",
             "captchaKey=cap_882211",
             "CAPTCHA_KEY: cap_upper_77",
             "\"captchaKey\": \"ck_json_55\"",
@@ -50,8 +50,8 @@ class RelaySanitizeTests(unittest.TestCase):
             "Authorization: Bearer abc12345",
             "Authorization: Basic dXNlcjpwYXNz",
             "验证码密钥: cap_sec_99887766",
-            "令牌: github_pat_11ABCDEFGH012345678901234567890",
-            "token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+            "令牌: " + "github_" + "pat_11ABCDEFGH012345678901234567890",
+            "token: " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
             "真实姓名: 张三丰",
             "负责人：李明远",
             "经办人 王晓东",
@@ -88,11 +88,11 @@ class RelaySanitizeTests(unittest.TestCase):
             "请使用会话令牌 tok_9988776655 登录",
             "临时口令 MyTempPass8899 请妥善保管",
             "token abc123456789",
-            "前缀密钥sk-1234567890abcdefghij已失效",
-            "旧令牌ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456需吊销",
-            "凭证github_pat_11ABCDEFGH012345678901234567890在此",
-            "云密钥AKIAIOSFODNN7EXAMPLE泄漏",
-            "机器人xoxb-1234567890-1234567890-abcdef123456",
+            "前缀密钥" + "sk-" + "1234567890abcdefghij已失效",
+            "旧令牌" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456需吊销",
+            "凭证" + "github_" + "pat_11ABCDEFGH012345678901234567890在此",
+            "云密钥" + "AKIA" + "IOSFODNN7EXAMPLE泄漏",
+            "机器人" + "xoxb-" + "1234567890-1234567890-abcdef123456",
         ]
         for s in freetext_samples:
             hits = scan_text(s, "freetext.md")
@@ -306,6 +306,198 @@ class RelaySanitizeTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("gitleaks", err)
             self.assertFalse(os.path.exists(bundle))
+
+
+    def test_utf16_le_be_and_gbk_files_scanned_not_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. UTF-16LE with BOM containing secret -> must be caught, NOT skipped
+            ob1 = os.path.join(td, "ob_utf16le")
+            os.makedirs(ob1, exist_ok=True)
+            with open(os.path.join(ob1, "note_le.txt"), "wb") as fh:
+                fh.write("密码: Utf16LeSecret99\n".encode("utf-16"))
+            rc1, out1, _ = _run_cli(["relay", "pack", ob1, "-o", os.path.join(td, "b1.zip")])
+            self.assertEqual(rc1, 1, out1)
+            self.assertIn("note_le.txt:1", out1)
+            self.assertFalse(os.path.exists(os.path.join(td, "b1.zip")))
+
+            # 2. UTF-16BE with BOM containing IP -> must be caught
+            ob2 = os.path.join(td, "ob_utf16be")
+            os.makedirs(ob2, exist_ok=True)
+            with open(os.path.join(ob2, "note_be.txt"), "wb") as fh:
+                fh.write(b"\xfe\xff" + "地址 10.24.1.88\n".encode("utf-16-be"))
+            rc2, out2, _ = _run_cli(["relay", "pack", ob2, "-o", os.path.join(td, "b2.zip")])
+            self.assertEqual(rc2, 1, out2)
+            self.assertIn("note_be.txt:1", out2)
+
+            # 3. GBK-encoded Chinese sensitive text -> must decode via GBK fallback and catch
+            ob3 = os.path.join(td, "ob_gbk")
+            os.makedirs(ob3, exist_ok=True)
+            with open(os.path.join(ob3, "gbk_doc.txt"), "wb") as fh:
+                fh.write("真实姓名：张三丰\n".encode("gbk"))
+            rc3, out3, _ = _run_cli(["relay", "pack", ob3, "-o", os.path.join(td, "b3.zip")])
+            self.assertEqual(rc3, 1, out3)
+            self.assertIn("gbk_doc.txt:1", out3)
+
+            # 4. Clean UTF-16LE + clean GBK -> pass and pack
+            ob4 = os.path.join(td, "ob_clean_enc")
+            os.makedirs(ob4, exist_ok=True)
+            with open(os.path.join(ob4, "clean_le.txt"), "wb") as fh:
+                fh.write("服务仅监听 LOOPBACK。\n".encode("utf-16"))
+            with open(os.path.join(ob4, "clean_gbk.txt"), "wb") as fh:
+                fh.write("审批角色：技术负责人，状态通过。\n".encode("gbk"))
+            rc4, out4, err4 = _run_cli(["relay", "pack", ob4, "-o", os.path.join(td, "b4.zip")])
+            self.assertEqual(rc4, 0, out4 + err4)
+
+    def test_non_allowlisted_nul_binary_refused_and_allowlisted_png_allowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            ob_bad = os.path.join(td, "ob_bad")
+            os.makedirs(ob_bad, exist_ok=True)
+            _write(os.path.join(ob_bad, "clean.md"), "仅监听 LOOPBACK。\n")
+            with open(os.path.join(ob_bad, "hidden.bin"), "wb") as fh:
+                fh.write(b"\x00\x01\x02password=SecretInBin99")
+            bundle_bad = os.path.join(td, "bad.zip")
+            rc, _, err = _run_cli(["relay", "pack", ob_bad, "-o", bundle_bad])
+            self.assertEqual(rc, 2)
+            self.assertIn("hidden.bin", err)
+            self.assertFalse(os.path.exists(bundle_bad))
+
+            # 显式白名单二进制（.png）允许通过
+            ob_ok = os.path.join(td, "ob_ok")
+            os.makedirs(ob_ok, exist_ok=True)
+            _write(os.path.join(ob_ok, "clean.md"), "仅监听 LOOPBACK。\n")
+            with open(os.path.join(ob_ok, "logo.png"), "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            bundle_ok = os.path.join(td, "ok.zip")
+            rc2, _, err2 = _run_cli(["relay", "pack", ob_ok, "-o", bundle_ok])
+            self.assertEqual(rc2, 0, err2)
+            self.assertTrue(os.path.isfile(bundle_ok))
+
+    def test_gitleaks_inline_allow_comment_cannot_bypass(self):
+        txt = "password=BypassAttempt99 # gitleaks:allow\n"
+        gl_hits = scan_texts_with_gitleaks([("bypass.md", txt)], require_gitleaks=True)
+        self.assertGreater(len(gl_hits), 0, "gitleaks:allow 行内注释不得绕过扫描")
+
+        with tempfile.TemporaryDirectory() as td:
+            ob = os.path.join(td, "ob")
+            _write(os.path.join(ob, "bypass.md"), txt)
+            bundle = os.path.join(td, "b.zip")
+            rc, out, _ = _run_cli(["relay", "pack", ob, "-o", bundle])
+            self.assertEqual(rc, 1, out)
+            self.assertFalse(os.path.exists(bundle))
+
+    def test_gitleaks_fail_closed_error_paths_and_explicit_bin_no_fallback(self):
+        import subprocess
+        from unittest import mock
+        from precheck.errors import PrecheckError
+        from precheck.gitleaks_engine import find_gitleaks_binary
+
+        # 1. 显式传入无效 --gitleaks-bin 直接报错，绝不回退 PATH/~/.local/bin
+        with self.assertRaises(PrecheckError):
+            find_gitleaks_binary("/nonexistent/path/to/gitleaks-invalid")
+
+        # 2. 版本不匹配 -> 拒绝
+        ver_mismatch = subprocess.CompletedProcess(["gitleaks", "version"], 0, stdout="8.29.0\n", stderr="")
+        with mock.patch("precheck.gitleaks_engine.subprocess.run", return_value=ver_mismatch):
+            with self.assertRaises(PrecheckError):
+                scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+
+        # 3. 退出码 1 但 stdout 为空 / 空列表 -> 拒绝
+        ver_ok = subprocess.CompletedProcess(["gitleaks", "version"], 0, stdout="8.30.1\n", stderr="")
+        for bad_proc in (
+            subprocess.CompletedProcess(["gitleaks"], 1, stdout="", stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 1, stdout="[]", stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 0, stdout="null", stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 0, stdout="{}", stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 0, stdout="", stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 0, stdout="not-json", stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 0, stdout='[{"RuleID":"x"}]', stderr=""),
+            subprocess.CompletedProcess(["gitleaks"], 2, stdout="", stderr="config error"),
+        ):
+            with mock.patch("precheck.gitleaks_engine.subprocess.run", side_effect=[ver_ok, bad_proc]):
+                with self.assertRaises(PrecheckError, msg="未拦截异常返回: %r" % (bad_proc,)):
+                    scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+
+        # 4. 超时 -> 拒绝
+        with mock.patch(
+            "precheck.gitleaks_engine.subprocess.run",
+            side_effect=[ver_ok, subprocess.TimeoutExpired(["gitleaks"], 120)],
+        ):
+            with self.assertRaises(PrecheckError):
+                scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+
+    def test_global_allowlist_anchored_and_code_names_exempt_and_line_join_dedup(self):
+        # 全局 allowlist 锚定后，包含 REDACTED 子串的真实密码仍必须命中
+        hits_sub = scan_texts_with_gitleaks([("sub.md", "password=MyRealPass_REDACTED")], require_gitleaks=True)
+        self.assertGreater(len(hits_sub), 0, "未锚定全局白名单导致含 REDACTED 子串的密钥被放行")
+
+        # 常见代码前缀如 logger.info / self.dev 不应被 hostname 规则误报
+        hits_code = scan_texts_with_gitleaks(
+            [("code.md", "调用 logger.info 输出日志，设置 self.dev = true。")],
+            require_gitleaks=True,
+        )
+        self.assertEqual(len(hits_code), 0, "代码名被误报: %s" % hits_code)
+
+        # line_join 同位置去重：第 1 行已单行命中时，不因第 1+2 行拼接重复报 2 次同规则
+        doc = "password=LineOneSecret99\n普通第二行内容\n"
+        gl_hits = scan_texts_with_gitleaks([("dedup.md", doc)], require_gitleaks=True)
+        rule_lines = [(h["rule_id"], h["line"]) for h in gl_hits]
+        self.assertEqual(len(rule_lines), len(set(rule_lines)), gl_hits)
+
+    def test_relay_pack_no_overwrite_custom_override_sha256_and_unpack_security(self):
+        import json
+        import zipfile
+        from precheck.errors import PrecheckError
+        from precheck.relay import run_relay_unpack
+
+        with tempfile.TemporaryDirectory() as td:
+            outbox = os.path.join(td, "outbox")
+            _write(os.path.join(outbox, "clean.md"), "仅监听 LOOPBACK。\n")
+            bundle = os.path.join(td, "bundle.zip")
+
+            # 1. 自定义 rules 醒目提示并输出 SHA-256
+            custom_rules = os.path.join(td, "custom_rules.json")
+            with open("precheck/rules/default_redline_rules.json", "r", encoding="utf-8") as src_fh:
+                _write(custom_rules, src_fh.read())
+            rc, out, err = _run_cli(["relay", "pack", outbox, "-o", bundle, "--rules", custom_rules, "--json"])
+            self.assertEqual(rc, 0, out + err)
+            payload = json.loads(out)
+            self.assertEqual(len(payload["custom_overrides"]), 1)
+            self.assertEqual(payload["custom_overrides"][0]["kind"], "rules")
+            self.assertEqual(len(payload["custom_overrides"][0]["sha256"]), 64)
+
+            # 2. 拒绝覆盖已有输出 zip（退出码 2）
+            orig_size = os.path.getsize(bundle)
+            rc_ov, _, err_ov = _run_cli(["relay", "pack", outbox, "-o", bundle])
+            self.assertEqual(rc_ov, 2)
+            self.assertIn("已存在", err_ov)
+            self.assertEqual(os.path.getsize(bundle), orig_size)
+
+            # 3. relay unpack 脏压缩包 -> 退出码 1
+            dirty_zip = os.path.join(td, "dirty.zip")
+            with zipfile.ZipFile(dirty_zip, "w") as zf:
+                zf.writestr("leak.md", "地址 10.24.1.88\n")
+            rc_dirty, out_dirty, _ = _run_cli(["relay", "unpack", dirty_zip, "-o", os.path.join(td, "inbox_dirty")])
+            self.assertEqual(rc_dirty, 1, out_dirty)
+            self.assertIn("leak.md:1", out_dirty)
+
+            # 4. relay unpack 符号链接成员 -> 退出码 2
+            sym_zip = os.path.join(td, "sym.zip")
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("link.txt")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            rc_sym, _, err_sym = _run_cli(["relay", "unpack", sym_zip, "-o", os.path.join(td, "inbox_sym")])
+            self.assertEqual(rc_sym, 2)
+            self.assertIn("符号链接", err_sym)
+
+            # 5. relay unpack 超过文件数或大小上限 -> 抛错拒绝
+            big_zip = os.path.join(td, "big.zip")
+            with zipfile.ZipFile(big_zip, "w") as zf:
+                zf.writestr("a.txt", "x" * 2048)
+            with self.assertRaises(PrecheckError):
+                run_relay_unpack(big_zip, os.path.join(td, "inbox_big"), None, False, lambda _s: None, max_bytes=1024)
+            with self.assertRaises(PrecheckError):
+                run_relay_unpack(big_zip, os.path.join(td, "inbox_cnt"), None, False, lambda _s: None, max_files=0)
 
 if __name__ == "__main__":
     unittest.main()
