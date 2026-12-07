@@ -176,8 +176,14 @@ def _expand_shell_vars(cmd):
     return expanded, env
 
 
+def _normalize_ifs(s):
+    """将 shell $IFS / ${IFS} 变量空白分隔符还原为空格（防止 git$IFS push / git${IFS}push 绕过）。"""
+    return re.sub(r"(?<!\\)(?:\$\{IFS(?::?-[^}]*)?\}|\$IFS(?![A-Za-z0-9_]))", " ", s)
+
+
 def _deobfuscate_command(cmd):
     s, _ = _expand_shell_vars(cmd)
+    s = _normalize_ifs(s)
     m_enc = re.search(r"(?i)-(?:e|ec|enc|encodedcommand)\s+([A-Za-z0-9+/=]{8,})", s)
     if m_enc:
         try:
@@ -238,6 +244,15 @@ def _strip_wrappers(seg):
         if m_xargs:
             s = m_xargs.group(1).strip()
             continue
+        # 剥离 shell 复合语句关键字前缀（then / do / else / elif / if / while / until / case 分支模式）
+        m_kw = re.match(r"^(?:then|do|else|elif|if|while|until|!)\s+(.*)$", s)
+        if m_kw:
+            s = m_kw.group(1).strip()
+            continue
+        m_case_arm = re.match(r"^(?:case\s+\S+\s+in\s+)?[^\s;&|\"'()]+\)\s+(.*)$", s)
+        if m_case_arm and not s.startswith("$("):
+            s = m_case_arm.group(1).strip()
+            continue
         m_wrap = re.match(
             r"(?i)^(?:"
             r"cmd(?:\.exe)?\s+/c|"
@@ -265,10 +280,70 @@ def _strip_wrappers(seg):
     return s
 
 
+def _split_exec_boundaries(seg):
+    """把 find -exec / -execdir / -ok / -okdir 后面的命令按边界拆出为独立命令段。"""
+    out = []
+    quote = None
+    paren_depth = 0
+    in_bt = False
+    i = 0
+    n = len(seg)
+    start = 0
+    while i < n:
+        ch = seg[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "`":
+            in_bt = True
+            i += 1
+            continue
+        if seg[i:i + 2] == "$(":
+            paren_depth += 1
+            i += 2
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            i += 1
+            continue
+        if paren_depth == 0:
+            # 识别 find 的 -exec / -execdir / -ok / -okdir 命令边界
+            m_exec = re.match(r"-(?:execdir|exec|okdir|ok)(?=\s)", seg[i:]) if (i > 0 and seg[i - 1].isspace()) else None
+            if m_exec:
+                out.append(seg[start:i])
+                i += m_exec.end()
+                start = i
+                continue
+            # 识别 \; 终止符作为命令边界
+            if seg[i:i + 2] == "\\;":
+                out.append(seg[start:i])
+                i += 2
+                start = i
+                continue
+        i += 1
+    if start < n:
+        out.append(seg[start:])
+    return [s for s in out if s.strip()]
+
+
 def _split_command_segments(cmd_str):
-    segments = []
+    """按命令边界切分（; / ;; / | / && / || / 换行 / find -exec/-ok / \\;），保持引号与 $(...) / `...` 完整。"""
+    raw_segments = []
     buf = []
     quote = None
+    paren_depth = 0
+    in_bt = False
     i = 0
     n = len(cmd_str)
     while i < n:
@@ -279,25 +354,56 @@ def _split_command_segments(cmd_str):
                 quote = None
             i += 1
             continue
+        if in_bt:
+            buf.append(ch)
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
         if ch in ("'", '"'):
             quote = ch
             buf.append(ch)
             i += 1
             continue
-        if cmd_str[i:i + 2] in ("&&", "||"):
-            segments.append("".join(buf))
-            buf = []
-            i += 2
-            continue
-        if ch in (";", "|", "\n"):
-            segments.append("".join(buf))
-            buf = []
+        if ch == "`":
+            in_bt = True
+            buf.append(ch)
             i += 1
             continue
+        if cmd_str[i:i + 2] == "$(":
+            paren_depth += 1
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0:
+            if cmd_str[i:i + 2] in ("&&", "||", ";;"):
+                raw_segments.append("".join(buf))
+                buf = []
+                i += 2
+                continue
+            if cmd_str[i:i + 2] == "\\;":
+                raw_segments.append("".join(buf))
+                buf = []
+                i += 2
+                continue
+            if ch in (";", "|", "\n"):
+                raw_segments.append("".join(buf))
+                buf = []
+                i += 1
+                continue
         buf.append(ch)
         i += 1
     if buf:
-        segments.append("".join(buf))
+        raw_segments.append("".join(buf))
+
+    segments = []
+    for seg in raw_segments:
+        segments.extend(_split_exec_boundaries(seg))
     return segments
 
 
@@ -412,9 +518,73 @@ def _extract_git_invocations(cmd):
     return invocations
 
 
+DYNAMIC_HEAD_EXPANSION_RE = re.compile(
+    r"\$\(|`|\$[A-Za-z_{]|%[A-Za-z_][A-Za-z0-9_]*%|%%?[A-Za-z]\b"
+)
+
+
+def _split_shell_head_and_args(seg):
+    """按 shell 词法切分命令头与参数，保持 $(...)、`...`、${...}、引号作为完整 token。"""
+    tokens = []
+    buf = []
+    quote = None
+    paren_depth = 0
+    in_bt = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if in_bt:
+            buf.append(ch)
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            in_bt = True
+            buf.append(ch)
+            i += 1
+            continue
+        if seg[i:i + 2] == "$(":
+            paren_depth += 1
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0 and ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    if not tokens:
+        return "", []
+    return tokens[0], tokens[1:]
+
+
 def _has_variable_git_evasion(cmd):
-    """检测通过未解析变量、变量拼接或 CMD for /f 循环绕过 git 检查的命令。"""
+    """检测命令位置出现无法静态解析的展开（$(...)、`...`、${...}、$VAR、%VAR%、$IFS）且后跟 git 写子命令。"""
     expanded, env = _expand_shell_vars(cmd)
+    expanded = _normalize_ifs(expanded)
     for raw_seg in _split_command_segments(expanded):
         s = _strip_wrappers(raw_seg)
         if not s:
@@ -423,9 +593,9 @@ def _has_variable_git_evasion(cmd):
         m_for = CMD_FOR_LOOP_RE.match(s)
         if m_for:
             do_body = _strip_wrappers(m_for.group(2))
-            if VAR_CMD_HEAD_RE.match(do_body):
-                parts = re.split(r"\s+", do_body)
-                arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
+            head_tok, rest_toks = _split_shell_head_and_args(do_body)
+            if head_tok and (VAR_CMD_HEAD_RE.match(do_body) or DYNAMIC_HEAD_EXPANSION_RE.search(head_tok)):
+                arg_tokens = [t.strip("\"'").lower() for t in rest_toks if t.strip()]
                 is_write, sub = _is_git_invocation_write(arg_tokens)
                 if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
                     return True, "检测到 CMD for /f 循环拼接执行 git 写操作（%s）" % sub
@@ -435,21 +605,21 @@ def _has_variable_git_evasion(cmd):
             continue
         if re.match(r"(?i)^set\s+", s) or re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*\s*=", s):
             continue
-        if VAR_CMD_HEAD_RE.match(s):
-            parts = re.split(r"\s+", s)
-            head_tok = parts[0]
-            arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
+
+        head_tok, rest_toks = _split_shell_head_and_args(s)
+        if head_tok and (VAR_CMD_HEAD_RE.match(s) or DYNAMIC_HEAD_EXPANSION_RE.search(head_tok)):
+            arg_tokens = [t.strip("\"'").lower() for t in rest_toks if t.strip()]
             is_write, sub = _is_git_invocation_write(arg_tokens)
             if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
-                return True, "检测到未解析变量拼接调用 git 写操作（%s ... %s）" % (head_tok, sub)
+                return True, "检测到命令位置动态展开调用 git 写操作（%s ... %s）" % (head_tok, sub)
 
     git_frag_vals = [v.lower() for v in env.values() if v.lower() in ("git", "git.exe", "gi", "it")]
     if git_frag_vals:
-        for raw_seg in _split_command_segments(cmd):
+        for raw_seg in _split_command_segments(_normalize_ifs(cmd)):
             s = _strip_wrappers(raw_seg)
-            if VAR_CMD_HEAD_RE.match(s):
-                parts = re.split(r"\s+", s)
-                arg_tokens = [t.strip("\"'").lower() for t in parts[1:] if t.strip()]
+            head_tok, rest_toks = _split_shell_head_and_args(s)
+            if head_tok and (VAR_CMD_HEAD_RE.match(s) or DYNAMIC_HEAD_EXPANSION_RE.search(head_tok)):
+                arg_tokens = [t.strip("\"'").lower() for t in rest_toks if t.strip()]
                 is_write, sub = _is_git_invocation_write(arg_tokens)
                 if is_write and (sub in WRITE_GIT_SUBCOMMANDS or sub == "branch"):
                     return True, "检测到变量片段拼接执行 git 写操作（%s）" % sub

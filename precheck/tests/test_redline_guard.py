@@ -308,5 +308,47 @@ class RedlineGuardTests(unittest.TestCase):
             self.assertEqual(res["decision"], "block", "漏拦 git 包装/子 shell 绕过: %s -> %r" % (cmd, res))
             self.assertEqual(res["rule_id"], "GIT_WRITE")
 
+
+    # --- qzb7qunt：4 类剩余 git 写绕过（$IFS、命令替换、复合语句体、find -exec/-ok）及 0 误拦 ---
+    def test_qzb7qunt_four_git_evasions_blocked_and_readonly_allowed(self):
+        must_block = [
+            # 1. $IFS / ${IFS} 变量空白分隔
+            "git$IFS push",
+            "git${IFS}push",
+            "git$IFS-C$IFS.${IFS}commit$IFS-m$IFS\"hack\"",
+            # 2. 命令替换拼出 git（$(...) / `...` / 部分拼接）
+            "$(echo git) push",
+            "$(echo git) commit -m x",
+            "`echo git` push",
+            "g$(echo it) push origin main",
+            # 3. 复合语句体（if/then/else/while/for/case）里的 git
+            "if true; then git push; fi",
+            "if false; then echo ok; else git commit -m x; fi",
+            "while true; do git reset --hard; done",
+            "for i in 1; do git push origin main; done",
+            "case x in x) git push ;; esac",
+            # 4. find -exec / -execdir / -ok 后面的 git
+            r"find . -exec git push \;",
+            r"find . -ok git commit -m x \;",
+            "find . -execdir git add . +",
+        ]
+        for cmd in must_block:
+            res = evaluate_tool_call({"tool": "run_command", "command": cmd})
+            self.assertEqual(res["decision"], "block", "漏拦 git 写绕过: %s -> %r" % (cmd, res))
+            self.assertIn(res["rule_id"], ("GIT_WRITE", "GIT_EVASION"), "%s -> %r" % (cmd, res))
+
+        must_allow = [
+            "git log --grep=push",
+            'grep -rn "git push" docs/',
+            "if true; then git status; fi",
+            r"find . -exec git status \;",
+            "$(echo git) status",
+            "git$IFS status",
+            "echo 'if true; then git push; fi'",
+        ]
+        for cmd in must_allow:
+            res = evaluate_tool_call({"tool": "run_command", "command": cmd})
+            self.assertEqual(res["decision"], "allow", "误拦正常命令: %s -> %r" % (cmd, res))
+
 if __name__ == "__main__":
     unittest.main()
