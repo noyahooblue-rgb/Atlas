@@ -260,8 +260,8 @@ class TestFakeDSRetryAndRawlog(unittest.TestCase):
             {
                 "type": "normal_huawei",
                 "usage": {
-                    "prompt_tokens": 500,
-                    "completion_tokens": 5000,
+                    "prompt_tokens": 15000,
+                    "completion_tokens": 1000,
                     "prompt_tokens_details": {"cached_tokens": 0},
                 },
             },
@@ -269,8 +269,8 @@ class TestFakeDSRetryAndRawlog(unittest.TestCase):
             {
                 "type": "normal_huawei",
                 "usage": {
-                    "prompt_tokens": 500,
-                    "completion_tokens": 5000,
+                    "prompt_tokens": 15000,
+                    "completion_tokens": 1000,
                     "prompt_tokens_details": {"cached_tokens": 0},
                 },
             },

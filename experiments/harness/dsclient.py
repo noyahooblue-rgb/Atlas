@@ -59,6 +59,27 @@ class DSTransportError(DSClientError):
         super().__init__(message)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Blocks all HTTP 3xx redirects so Authorization headers can never leak."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) blocked to prevent Authorization header leak",
+            headers,
+            fp,
+        )
+
+
 def _is_definitely_unsent(reason: Any) -> bool:
     """Return True only for errors proving the HTTP request was never sent."""
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
@@ -170,6 +191,7 @@ class DSClient:
         self._api_key = api_key
         self.redactor = redactor
         self.redactor.add_secret(api_key)
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def __repr__(self) -> str:
         return (
@@ -191,7 +213,7 @@ class DSClient:
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": [dict(m) for m in messages],
-            "max_completion_tokens": int(max_completion_tokens),
+            self.config.max_tokens_param: int(max_completion_tokens),
         }
         if self.config.provider == PROVIDER_HUAWEI_MAAS and self.config.thinking:
             payload["thinking"] = {"type": self.config.thinking}
@@ -213,7 +235,7 @@ class DSClient:
         stream: bool = False,
         timeout: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Execute POST {base_url}/chat/completions.
+        """Execute POST {base_url}/chat/completions without following redirects.
 
         Returns ``(request_payload, response_json)`` both redacted.
         """
@@ -239,7 +261,7 @@ class DSClient:
         eff_timeout = self.config.timeout_seconds if timeout is None else timeout
 
         try:
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            with self._opener.open(req, timeout=eff_timeout) as resp:
                 content_type = (resp.headers.get("Content-Type") or "").lower()
                 if stream or "text/event-stream" in content_type:
                     lines = resp.readlines()
@@ -263,8 +285,9 @@ class DSClient:
                     usage = err_json["usage"]
             except Exception:
                 pass
+            detail = redacted_body or self.redactor.redact_text(str(exc.reason))
             msg = self.redactor.redact_text(
-                f"HTTP {exc.code} from {self.config.base_url}: {redacted_body}"
+                f"HTTP {exc.code} from {self.config.base_url}: {detail}"
             )
             raise DSHTTPError(
                 status_code=exc.code,
@@ -314,7 +337,7 @@ class DSClient:
         }
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 data = json.loads(body)
         except urllib.error.HTTPError as exc:

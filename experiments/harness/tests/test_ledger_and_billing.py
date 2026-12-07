@@ -311,10 +311,10 @@ class TestReworkSafeguardsM1ToM4(unittest.TestCase):
             over_scenario = {
                 "type": "normal_huawei",
                 "usage": {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 10000,
+                    "prompt_tokens": 50000,
+                    "completion_tokens": 1000,
                     "prompt_tokens_details": {"cached_tokens": 0},
-                    "completion_tokens_details": {"reasoning_tokens": 1000},
+                    "completion_tokens_details": {"reasoning_tokens": 200},
                 },
             }
             with FakeDSServer(scenarios=[over_scenario], loop=True) as srv:
@@ -399,7 +399,7 @@ class TestReworkSafeguardsM1ToM4(unittest.TestCase):
             )
             ledger_m.settle_reservation(
                 r0,
-                parse_usage({"prompt_tokens": 0, "completion_tokens": 122500}),  # 122500*8/1e6 = 0.98
+                parse_usage({"prompt_tokens": 490000, "completion_tokens": 0}),  # 490000*2/1e6 = 0.98
             )
             with self.assertRaises(BudgetStoppedError) as ctx_m:
                 ledger_m.reserve_for_request(

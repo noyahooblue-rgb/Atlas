@@ -177,7 +177,6 @@ class ExperimentRunner:
                 settlement: SettlementResult | None = None
 
                 if isinstance(exc, DSHTTPError) and exc.usage is not None:
-                    # Server returned explicit usage on error (e.g. 429 with usage)
                     parsed_err_usage = parse_usage(
                         exc.usage, fallback_input_tokens=reservation.est_input_tokens
                     )
@@ -189,18 +188,16 @@ class ExperimentRunner:
                     isinstance(exc, DSHTTPError)
                     and exc.status_code in _EXPLICIT_UNBILLED_HTTP_CODES
                 ):
-                    # Explicitly rejected before billing (400/401/403/404 without usage)
                     self.ledger.release_reservation(
                         reservation, reason=f"http_{exc.status_code}_unbilled"
                     )
                 elif isinstance(exc, DSTransportError) and not exc.request_sent_unknown:
-                    # Definitely never sent (connection refused / DNS failure)
                     self.ledger.release_reservation(
                         reservation, reason="transport_definitely_unsent"
                     )
                 else:
-                    # Timeout, disconnect while reading, 5xx/429 without usage:
-                    # server may still bill -> settle conservatively at reserved cost!
+                    # Timeout, disconnect, redirect (3xx), 5xx/429 without usage:
+                    # settle conservatively at reserved cost.
                     settlement = self.ledger.settle_conservative_reservation(
                         reservation,
                         reason=f"attempt_{attempt}_uncertain_error",
@@ -258,6 +255,11 @@ class ExperimentRunner:
                             str(settlement.over_reservation_cny)
                             if settlement is not None
                             else "0"
+                        ),
+                        "completion_cap_exceeded": (
+                            settlement.completion_cap_exceeded
+                            if settlement is not None
+                            else False
                         ),
                         "conservative_settlement": (
                             settlement.conservative_settlement
@@ -327,12 +329,24 @@ class ExperimentRunner:
                     "cost_cny": str(settlement.actual_cost_cny),
                     "over_reservation": settlement.over_reservation,
                     "over_reservation_cny": str(settlement.over_reservation_cny),
+                    "completion_cap_exceeded": settlement.completion_cap_exceeded,
                     "conservative_settlement": settlement.conservative_settlement,
                     "settlement_note": settlement.settlement_note,
                     "is_peak_utc": settlement.is_peak_utc,
                 }
             )
             self.ledger.record_run_outcome(experiment_id, run_id, "ok")
+
+            if settlement.completion_cap_exceeded:
+                stop_report = self.ledger.build_report(
+                    experiment_id,
+                    reason=(
+                        f"预算停止：服务端返回 completion_tokens={parsed.output_tokens} "
+                        f"超过本次请求上限 {reservation.effective_max_completion_tokens}，已按实际用量入账并立即停止本实验"
+                    ),
+                )
+                raise BudgetStoppedError(stop_report)
+
             return RunResult(
                 experiment_id=experiment_id,
                 run_id=run_id,

@@ -32,8 +32,15 @@ class RawLogger:
     def append(self, record: Mapping[str, Any]) -> dict[str, Any]:
         sanitized = self.redactor.redact_obj(dict(record))
         self.rawlog_path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")) + "\n"
         with FileLock(self.lock_path):
+            need_leading_newline = False
+            if self.rawlog_path.exists() and self.rawlog_path.stat().st_size > 0:
+                with open(self.rawlog_path, "rb") as rf:
+                    rf.seek(-1, os.SEEK_END)
+                    if rf.read(1) != b"\n":
+                        need_leading_newline = True
+            prefix = "\n" if need_leading_newline else ""
+            line = prefix + json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")) + "\n"
             with open(self.rawlog_path, "a", encoding="utf-8") as f:
                 f.write(line)
                 f.flush()
@@ -146,7 +153,6 @@ def recalculate_from_rawlog(
                 )
 
                 if is_conservative and raw_usage is None and reserved_cny is not None:
-                    # M1: timeout / disconnect / 5xx without usage settled at reserved cost
                     recomputed = reserved_cny
                     conservative_count += 1
                 else:
@@ -168,7 +174,9 @@ def recalculate_from_rawlog(
                     total_out += parsed.output_tokens
                     total_reasoning += parsed.reasoning_tokens
 
-                if reserved_cny is not None and recomputed > reserved_cny:
+                if (reserved_cny is not None and recomputed > reserved_cny) or rec.get(
+                    "completion_cap_exceeded"
+                ):
                     over_res_count += 1
 
                 total_cost += recomputed

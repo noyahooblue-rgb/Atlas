@@ -23,6 +23,11 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--thinking", choices=("enabled", "disabled"))
     parser.add_argument("--max-completion-tokens", dest="max_completion_tokens", type=int)
     parser.add_argument(
+        "--max-tokens-param",
+        dest="max_tokens_param",
+        choices=("max_completion_tokens", "max_tokens"),
+    )
+    parser.add_argument(
         "--allow-insecure-local",
         dest="allow_insecure_local",
         action="store_true",
@@ -42,6 +47,7 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
         "model",
         "thinking",
         "max_completion_tokens",
+        "max_tokens_param",
         "allow_insecure_local",
         "timeout_seconds",
         "ledger_path",

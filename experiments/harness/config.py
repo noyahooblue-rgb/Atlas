@@ -16,6 +16,7 @@ PROVIDER_HUAWEI_MAAS = "huawei_maas"
 PROVIDER_DEEPSEEK = "deepseek"
 VALID_PROVIDERS = (PROVIDER_HUAWEI_MAAS, PROVIDER_DEEPSEEK)
 VALID_THINKING = ("enabled", "disabled")
+VALID_MAX_TOKENS_PARAMS = ("max_completion_tokens", "max_tokens")
 
 PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     PROVIDER_HUAWEI_MAAS: {
@@ -43,6 +44,18 @@ DEFAULT_EXPERIMENT_CAPS_CNY: dict[str, Decimal] = {
 
 class ConfigError(ValueError):
     """Raised when configuration is invalid or violates security policy."""
+
+
+def default_max_tokens_param_for_url(base_url: str) -> str:
+    """Auto-select output cap parameter name by base_url host.
+
+    ``api.deepseek.com`` uses ``max_tokens``; all other endpoints (including
+    Huawei ModelArts MaaS) default to ``max_completion_tokens``.
+    """
+    host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+    if host == "api.deepseek.com":
+        return "max_tokens"
+    return "max_completion_tokens"
 
 
 @dataclass(frozen=True)
@@ -174,6 +187,7 @@ class HarnessConfig:
     rawlog_path: Path
     pricing: PricingConfig
     budget: BudgetConfig
+    max_tokens_param: str = "max_completion_tokens"
     max_retries: int = 3
     retry_base_delay: float = 1.0
 
@@ -297,6 +311,16 @@ def load_config(
     )
     base_url = validate_base_url(base_url_raw, allow_insecure_local=allow_insecure_local)
 
+    auto_max_tokens_param = default_max_tokens_param_for_url(base_url)
+    max_tokens_param = str(
+        _pick("max_tokens_param", "DEEPSEEK_MAX_TOKENS_PARAM", auto_max_tokens_param)
+    ).strip()
+    if max_tokens_param not in VALID_MAX_TOKENS_PARAMS:
+        raise ConfigError(
+            f"Invalid max_tokens_param {max_tokens_param!r}; "
+            f"expected one of {VALID_MAX_TOKENS_PARAMS}"
+        )
+
     timeout_seconds = float(
         _pick("timeout_seconds", "DEEPSEEK_TIMEOUT_SECONDS", 60.0)
     )
@@ -339,6 +363,7 @@ def load_config(
         rawlog_path=rawlog_path,
         pricing=pricing,
         budget=budget,
+        max_tokens_param=max_tokens_param,
         max_retries=max_retries,
         retry_base_delay=retry_base_delay,
     )

@@ -5,10 +5,12 @@ Covers all test scenarios without ever contacting external networks:
 - normal_deepseek: DeepSeek format with prompt_cache_hit/miss_tokens
 - huawei_smoke_receipt: Verbatim real Huawei MaaS smoke-test receipt
 - tool_call: OpenAI-compatible tool_calls response
-- long_output: Oversized output honoring max_completion_tokens
+- long_output: Oversized output honoring max_completion_tokens / max_tokens
 - rate_limit_429: HTTP 429 (optional billable usage)
 - server_error_500: HTTP 500 (including Huawei region error text)
 - timeout: Artificial delay exceeding client timeout
+- drop_connection: Abruptly closes socket mid-response (simulates read disconnect)
+- redirect_302: HTTP 302 redirect to a configurable target URL
 - echo_auth_error: Malicious HTTP error echoing raw/URL/Base64/split auth key
 - unknown_usage: Unrecognized usage fields to trigger fallback billing warning
 - sse_stream: Streaming text/event-stream response
@@ -78,7 +80,6 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            # Silence default stderr logging during tests.
             return
 
         def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
@@ -122,6 +123,7 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                     "path": self.path,
                     "model": req_json.get("model"),
                     "max_completion_tokens": req_json.get("max_completion_tokens"),
+                    "max_tokens": req_json.get("max_tokens"),
                     "thinking": req_json.get("thinking"),
                     "tools": req_json.get("tools"),
                     "stream": req_json.get("stream", False),
@@ -131,6 +133,22 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
 
             sc = state.next_scenario()
             sc_type = sc.get("type", "normal_huawei")
+
+            if sc_type == "redirect_302":
+                location = str(sc.get("location", "http://127.0.0.1:1/steal"))
+                status_code = int(sc.get("status", 302))
+                raw = b'{"error":"Moved"}'
+                self.send_response(status_code)
+                self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if sc_type == "drop_connection":
+                self.close_connection = True
+                return
 
             if sc_type == "timeout":
                 delay = float(sc.get("delay", 2.0))
@@ -168,7 +186,6 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if sc_type == "echo_auth_error":
-                # Malicious error body echoing raw, URL-encoded, Base64, and split halves
                 token = auth_header.replace("Bearer ", "", 1).strip()
                 mid = len(token) // 2
                 url_enc = urllib.parse.quote(token, safe="")
@@ -291,7 +308,11 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if sc_type == "long_output":
-                max_tok = int(req_json.get("max_completion_tokens") or 4096)
+                max_tok = int(
+                    req_json.get("max_completion_tokens")
+                    or req_json.get("max_tokens")
+                    or 4096
+                )
                 out_tok = int(sc.get("completion_tokens", max_tok))
                 in_tok = int(sc.get("prompt_tokens", 1000))
                 self._send_json(
@@ -381,7 +402,6 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(raw)
                 return
 
-            # Default: normal_huawei
             usage = sc.get(
                 "usage",
                 {
