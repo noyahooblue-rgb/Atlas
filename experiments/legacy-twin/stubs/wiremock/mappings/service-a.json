@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "POST",
+    "urlPath": "/service-a/check"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "status": "OK",
+      "channel": "http_a",
+      "code": "0000",
+      "scenario": "SC-05"
+    }
+  }
+}
