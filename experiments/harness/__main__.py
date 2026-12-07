@@ -34,6 +34,13 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Explicitly opt in to http://127.0.0.1 or http://localhost",
     )
+    parser.add_argument(
+        "--allow-custom-host",
+        dest="allow_custom_host",
+        action="store_true",
+        default=None,
+        help="Explicitly opt in to HTTPS hosts outside the default provider allowlist",
+    )
     parser.add_argument("--timeout", dest="timeout_seconds", type=float)
     parser.add_argument("--ledger", dest="ledger_path")
     parser.add_argument("--rawlog", dest="rawlog_path")
@@ -49,6 +56,7 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
         "max_completion_tokens",
         "max_tokens_param",
         "allow_insecure_local",
+        "allow_custom_host",
         "timeout_seconds",
         "ledger_path",
         "rawlog_path",

@@ -1,4 +1,4 @@
-"""Tests for Kiro Round-3 rework items M1-M4."""
+"""Tests for Kiro Round-3 rework items M1-M4 (updated for Round-4 N1 & S3-new)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from experiments.harness.ledger import (
     BudgetLedger,
     BudgetStoppedError,
     LedgerCorruptionError,
-    _append_jsonl_fsync,
+    parse_usage,
 )
 from experiments.harness.rawlog import recalculate_from_rawlog
 from experiments.harness.redactor import MaskedSecret, SecretRedactor
@@ -88,7 +88,7 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
                     self.assertEqual(audit.cost_diff_cny, Decimal("0"))
 
     def test_m2_max_tokens_param_auto_select_env_override_and_mutually_exclusive(self) -> None:
-        """M2: api.deepseek.com auto-selects max_tokens; others default to
+        """M2: api.deepseek.com auto-selects max_tokens; Huawei defaults to
         max_completion_tokens; DEEPSEEK_MAX_TOKENS_PARAM overrides; never both.
         """
         # 1. api.deepseek.com -> max_tokens
@@ -133,8 +133,9 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
                 self.assertIsNone(rec["max_completion_tokens"])
 
     def test_m2_server_ignores_output_cap_stops_experiment_immediately_and_bills_actual(self) -> None:
-        """M2: If response completion_tokens > requested cap, bill actual usage,
-        flag over_reservation, and immediately stop the experiment (not just count).
+        """M2 + S3-new: If response completion_tokens > requested cap, bill actual usage,
+        include the settled triggering RunResult in BatchResult.results, flag
+        over_reservation, and immediately stop the experiment.
         """
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -169,7 +170,10 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
                 ]
                 batch = runner.run_batch("EXP-0", tasks)
                 self.assertTrue(batch.stopped_by_budget)
-                self.assertEqual(len(batch.results), 0)
+                # S3-new: triggering settled RunResult is preserved in BatchResult.results
+                self.assertEqual(len(batch.results), 1)
+                self.assertEqual(batch.results[0].run_id, "cap-1")
+                self.assertEqual(batch.results[0].status, "ok")
                 # Server must have been called ONLY ONCE (experiment stopped immediately!)
                 self.assertEqual(len(srv.state.recorded_requests), 1)
                 assert batch.budget_report is not None
@@ -195,9 +199,10 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
                 self.assertEqual(audit.cost_diff_cny, Decimal("0"))
                 self.assertEqual(audit.over_reservations, 1)
 
-    def test_m3_trailing_partial_line_and_newline_before_append(self) -> None:
-        """M3: Trailing partial line from crash keeps open reserve counted (>= true spent),
-        and next append prepends newline so the new record is never fused into the bad line.
+    def test_m3_n1_trailing_partial_line_quarantined_and_subsequent_cycles_succeed(self) -> None:
+        """M3 + N1: Trailing partial line from crash is quarantined to sibling .crash-*
+        file and truncated inside FileLock before read, keeping open reserve counted
+        and allowing subsequent reserve/settle cycles to succeed cleanly.
         """
         with tempfile.TemporaryDirectory() as tmp:
             ledger_path = Path(tmp) / "ledger.jsonl"
@@ -212,36 +217,29 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
             r1 = ledger.reserve_for_request(
                 "EXP-0", "crash-r1", PROVIDER_HUAWEI_MAAS, [{"role": "user", "content": "hi"}], 2048
             )
-            # Simulate hard crash writing an incomplete trailing settle line with NO newline
+            partial = b'{"entry_type":"settle","reservation_id":"' + r1.reservation_id.encode()[:8]
             with open(ledger_path, "ab") as f:
-                f.write(b'{"entry_type":"settle","reservation_id":"' + r1.reservation_id.encode()[:8])
+                f.write(partial)
 
-            # Restart: trailing partial line is ignored, open reserve R1 counted at full reserved cost
+            # Restart: trailing partial line is quarantined & truncated, open reserve R1 counted
             restarted = BudgetLedger(ledger_path, budget, PricingConfig.default())
             snap = restarted.snapshot()
-            self.assertGreaterEqual(snap.total_spent_cny, r1.reserved_cost_cny)
             self.assertEqual(snap.total_spent_cny, r1.reserved_cost_cny)
 
-            # Subsequent normal append must prepend '\n' so new record is NOT fused with partial line
-            _append_jsonl_fsync(
-                ledger_path,
-                {
-                    "entry_type": "reserve",
-                    "reservation_id": "next-clean-res",
-                    "experiment_id": "EXP-0",
-                    "run_id": "clean-r2",
-                    "provider": PROVIDER_HUAWEI_MAAS,
-                    "reserved_cost_cny": "0.016386",
-                },
-            )
-            lines = ledger_path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 3)
-            last_rec = json.loads(lines[-1])
-            self.assertEqual(last_rec["reservation_id"], "next-clean-res")
+            crash_files = list(Path(tmp).glob("ledger.jsonl.crash-*"))
+            self.assertEqual(len(crash_files), 1)
+            self.assertEqual(crash_files[0].read_bytes(), partial)
 
-            # And now that the bad line is NO LONGER at EOF, reading must refuse to start!
-            with self.assertRaises(LedgerCorruptionError):
-                restarted.snapshot()
+            # Subsequent reserve/settle cycles succeed cleanly without wedging
+            r2 = restarted.reserve_for_request(
+                "EXP-0", "clean-r2", PROVIDER_HUAWEI_MAAS, [{"role": "user", "content": "hi"}], 1024
+            )
+            restarted.settle_reservation(
+                r2,
+                parse_usage({"prompt_tokens": 10, "completion_tokens": 10}),
+            )
+            snap2 = restarted.snapshot()
+            self.assertGreater(snap2.total_spent_cny, r1.reserved_cost_cny)
 
     def test_m3_midfile_corrupted_json_refuses_to_start(self) -> None:
         """M3: Any corrupted JSON line not at EOF must raise LedgerCorruptionError."""

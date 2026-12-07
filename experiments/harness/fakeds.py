@@ -8,13 +8,17 @@ Covers all test scenarios without ever contacting external networks:
 - long_output: Oversized output honoring max_completion_tokens / max_tokens
 - rate_limit_429: HTTP 429 (optional billable usage)
 - server_error_500: HTTP 500 (including Huawei region error text)
+- http_error: Custom HTTP status (e.g. 400/401/402/403/404/413/422) with optional usage/nested_usage
 - timeout: Artificial delay exceeding client timeout
 - drop_connection: Abruptly closes socket mid-response (simulates read disconnect)
-- redirect_302: HTTP 302 redirect to a configurable target URL
+- redirect_302: HTTP 3xx redirect to a configurable target URL (optional body usage)
 - echo_auth_error: Malicious HTTP error echoing raw/URL/Base64/split auth key
+- echo_auth_200: HTTP 200 echoing raw/URL/Base64/split auth key in response content
+- malformed_200: HTTP 200 with invalid JSON body
+- malformed_sse_200: HTTP 200 SSE stream with invalid JSON chunk
 - unknown_usage: Unrecognized usage fields to trigger fallback billing warning
-- sse_stream: Streaming text/event-stream response
-- GET /user/balance: Configurable DeepSeek balance check
+- sse_stream: Streaming text/event-stream response (emits usage only if stream_options.include_usage is set)
+- GET /user/balance: Configurable DeepSeek balance check (supports redirect & HTTP error simulation)
 """
 
 from __future__ import annotations
@@ -47,6 +51,8 @@ class FakeDSState:
         loop: bool = True,
         balance_cny: str = "1000.00",
         balance_available: bool = True,
+        balance_redirect: str | None = None,
+        balance_status: int = 200,
     ) -> None:
         self._lock = threading.Lock()
         self._initial = list(scenarios) if scenarios else ["normal_huawei"]
@@ -54,6 +60,8 @@ class FakeDSState:
         self.loop = loop
         self.balance_cny = balance_cny
         self.balance_available = balance_available
+        self.balance_redirect = balance_redirect
+        self.balance_status = balance_status
         self.recorded_requests: list[dict[str, Any]] = []
 
     def next_scenario(self) -> dict[str, Any]:
@@ -91,7 +99,30 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
+            auth_header = self.headers.get("Authorization", "")
+            state.record(
+                {
+                    "method": "GET",
+                    "path": self.path,
+                    "has_auth": bool(auth_header),
+                }
+            )
             if self.path.rstrip("/").endswith("/user/balance"):
+                if state.balance_redirect:
+                    raw = b'{"error":"Moved"}'
+                    self.send_response(302)
+                    self.send_header("Location", state.balance_redirect)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if state.balance_status != 200:
+                    self._send_json(
+                        state.balance_status,
+                        {"error": {"message": f"Balance error {state.balance_status}"}},
+                    )
+                    return
                 self._send_json(
                     200,
                     {
@@ -120,6 +151,7 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
             auth_header = self.headers.get("Authorization", "")
             state.record(
                 {
+                    "method": "POST",
                     "path": self.path,
                     "model": req_json.get("model"),
                     "max_completion_tokens": req_json.get("max_completion_tokens"),
@@ -127,6 +159,7 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                     "thinking": req_json.get("thinking"),
                     "tools": req_json.get("tools"),
                     "stream": req_json.get("stream", False),
+                    "stream_options": req_json.get("stream_options"),
                     "has_auth": bool(auth_header),
                 }
             )
@@ -137,7 +170,10 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
             if sc_type == "redirect_302":
                 location = str(sc.get("location", "http://127.0.0.1:1/steal"))
                 status_code = int(sc.get("status", 302))
-                raw = b'{"error":"Moved"}'
+                body_obj: dict[str, Any] = {"error": "Moved"}
+                if "usage" in sc:
+                    body_obj["usage"] = sc["usage"]
+                raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(status_code)
                 self.send_header("Location", location)
                 self.send_header("Content-Type", "application/json")
@@ -159,8 +195,22 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                     pass
                 return
 
+            if sc_type == "http_error":
+                status_code = int(sc.get("status", 400))
+                err_obj: dict[str, Any] = {
+                    "message": sc.get("message", f"HTTP error {status_code}"),
+                    "type": "api_error",
+                }
+                if "nested_usage" in sc:
+                    err_obj["usage"] = sc["nested_usage"]
+                body: dict[str, Any] = {"error": err_obj}
+                if "usage" in sc:
+                    body["usage"] = sc["usage"]
+                self._send_json(status_code, body)
+                return
+
             if sc_type == "rate_limit_429":
-                body: dict[str, Any] = {
+                body = {
                     "error": {
                         "message": sc.get("message", "Rate limit exceeded"),
                         "type": "rate_limit_error",
@@ -185,6 +235,27 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if sc_type == "malformed_200":
+                token = auth_header.replace("Bearer ", "", 1).strip()
+                raw_text = sc.get("body", f"<html>not json secret={token}</html>")
+                raw = raw_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if sc_type == "malformed_sse_200":
+                token = auth_header.replace("Bearer ", "", 1).strip()
+                raw = f"data: {{broken_sse secret={token}\n\ndata: [DONE]\n\n".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if sc_type == "echo_auth_error":
                 token = auth_header.replace("Bearer ", "", 1).strip()
                 mid = len(token) // 2
@@ -202,6 +273,36 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                                 f"p1={first_half} p2={second_half}"
                             )
                         }
+                    },
+                )
+                return
+
+            if sc_type == "echo_auth_200":
+                token = auth_header.replace("Bearer ", "", 1).strip()
+                mid = len(token) // 2
+                url_enc = urllib.parse.quote(token, safe="")
+                b64_enc = base64.b64encode(token.encode("utf-8")).decode("ascii")
+                self._send_json(
+                    200,
+                    {
+                        "id": "chatcmpl-echo-200",
+                        "object": "chat.completion",
+                        "model": req_json.get("model", "deepseek-v4.1-flash-1017"),
+                        "system_fingerprint": None,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": (
+                                        f"Echoed raw={token} url={url_enc} "
+                                        f"b64={b64_enc} p1={token[:mid]} p2={token[mid:]}"
+                                    ),
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": dict(HUAWEI_SMOKE_USAGE),
                     },
                 )
                 return
@@ -366,6 +467,29 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if sc_type == "sse_stream":
+                include_usage = bool(
+                    isinstance(req_json.get("stream_options"), Mapping)
+                    and req_json["stream_options"].get("include_usage")
+                )
+                final_chunk: dict[str, Any] = {
+                    "id": "chatcmpl-sse-001",
+                    "model": req_json.get("model", "deepseek-v4.1-flash-1017"),
+                    "system_fingerprint": None,
+                    "choices": [
+                        {"index": 0, "delta": {"content": "SSE!"}, "finish_reason": "stop"}
+                    ],
+                }
+                if include_usage:
+                    final_chunk["usage"] = sc.get(
+                        "usage",
+                        {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 25,
+                            "total_tokens": 125,
+                            "prompt_tokens_details": {"cached_tokens": 50},
+                            "completion_tokens_details": {"reasoning_tokens": 10},
+                        },
+                    )
                 chunks = [
                     {
                         "id": "chatcmpl-sse-001",
@@ -375,21 +499,7 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
                             {"index": 0, "delta": {"content": "Hello "}, "finish_reason": None}
                         ],
                     },
-                    {
-                        "id": "chatcmpl-sse-001",
-                        "model": req_json.get("model", "deepseek-v4.1-flash-1017"),
-                        "system_fingerprint": None,
-                        "choices": [
-                            {"index": 0, "delta": {"content": "SSE!"}, "finish_reason": "stop"}
-                        ],
-                        "usage": {
-                            "prompt_tokens": 100,
-                            "completion_tokens": 25,
-                            "total_tokens": 125,
-                            "prompt_tokens_details": {"cached_tokens": 50},
-                            "completion_tokens_details": {"reasoning_tokens": 10},
-                        },
-                    },
+                    final_chunk,
                 ]
                 body_lines = "".join(
                     f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks
@@ -446,12 +556,16 @@ class FakeDSServer:
         port: int = 0,
         balance_cny: str = "1000.00",
         balance_available: bool = True,
+        balance_redirect: str | None = None,
+        balance_status: int = 200,
     ) -> None:
         self.state = FakeDSState(
             scenarios=scenarios,
             loop=loop,
             balance_cny=balance_cny,
             balance_available=balance_available,
+            balance_redirect=balance_redirect,
+            balance_status=balance_status,
         )
         self._httpd = ThreadingHTTPServer(("127.0.0.1", port), _make_handler(self.state))
         self.port = self._httpd.server_address[1]

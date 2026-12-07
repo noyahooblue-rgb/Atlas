@@ -17,6 +17,7 @@ PROVIDER_DEEPSEEK = "deepseek"
 VALID_PROVIDERS = (PROVIDER_HUAWEI_MAAS, PROVIDER_DEEPSEEK)
 VALID_THINKING = ("enabled", "disabled")
 VALID_MAX_TOKENS_PARAMS = ("max_completion_tokens", "max_tokens")
+DEFAULT_ALLOWED_HTTPS_HOSTS = frozenset({"api.deepseek.com", "api.modelarts-maas.com"})
 
 PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     PROVIDER_HUAWEI_MAAS: {
@@ -47,13 +48,22 @@ class ConfigError(ValueError):
 
 
 def default_max_tokens_param_for_url(base_url: str) -> str:
-    """Auto-select output cap parameter name by base_url host.
-
-    ``api.deepseek.com`` uses ``max_tokens``; all other endpoints (including
-    Huawei ModelArts MaaS) default to ``max_completion_tokens``.
-    """
-    host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+    """Auto-select output cap parameter name by base_url host (trailing dot stripped)."""
+    host = (urllib.parse.urlparse(base_url).hostname or "").lower().rstrip(".")
     if host == "api.deepseek.com":
+        return "max_tokens"
+    return "max_completion_tokens"
+
+
+def default_max_tokens_param(provider: str, base_url: str) -> str:
+    """Auto-select output cap parameter name by provider and base_url host.
+
+    ``api.deepseek.com`` (with or without trailing dot) and provider ``deepseek``
+    default to ``max_tokens``; Huawei ModelArts MaaS and other endpoints default
+    to ``max_completion_tokens``.
+    """
+    host = (urllib.parse.urlparse(base_url).hostname or "").lower().rstrip(".")
+    if host == "api.deepseek.com" or provider == PROVIDER_DEEPSEEK:
         return "max_tokens"
     return "max_completion_tokens"
 
@@ -133,6 +143,7 @@ class BudgetConfig:
     min_completion_tokens: int = 1024
     total_safety_margin: Decimal = Decimal("0.02")
     max_over_reservations_per_exp: int = 3
+    cap_exceeded_tolerance: int = 0
     experiment_caps_cny: dict[str, Decimal] = field(
         default_factory=lambda: dict(DEFAULT_EXPERIMENT_CAPS_CNY)
     )
@@ -147,6 +158,9 @@ class BudgetConfig:
         max_over = int(data.get("max_over_reservations_per_exp", 3))
         if max_over <= 0:
             raise ConfigError("max_over_reservations_per_exp must be positive")
+        cap_tol = int(data.get("cap_exceeded_tolerance", 0))
+        if cap_tol < 0:
+            raise ConfigError("cap_exceeded_tolerance must be non-negative")
         return cls(
             total_cap_cny=Decimal(str(data.get("total_cap_cny", "1070"))),
             single_run_cap_cny=Decimal(str(data.get("single_run_cap_cny", "7"))),
@@ -154,6 +168,7 @@ class BudgetConfig:
             min_completion_tokens=int(data.get("min_completion_tokens", 1024)),
             total_safety_margin=margin,
             max_over_reservations_per_exp=max_over,
+            cap_exceeded_tolerance=cap_tol,
             experiment_caps_cny=caps,
         )
 
@@ -188,22 +203,43 @@ class HarnessConfig:
     pricing: PricingConfig
     budget: BudgetConfig
     max_tokens_param: str = "max_completion_tokens"
+    allow_custom_host: bool = False
     max_retries: int = 3
     retry_base_delay: float = 1.0
 
 
-def validate_base_url(base_url: str, allow_insecure_local: bool = False) -> str:
-    """Validate base_url: HTTPS only by default; http://localhost/127.0.0.1 only on opt-in."""
+def validate_base_url(
+    base_url: str,
+    allow_insecure_local: bool = False,
+    allow_custom_host: bool = False,
+) -> str:
+    """Validate base_url:
+    - Reject embedded userinfo (username/password) unconditionally.
+    - HTTPS only by default, restricted to ``DEFAULT_ALLOWED_HTTPS_HOSTS`` unless
+      ``allow_custom_host=True``.
+    - Plain HTTP to ``localhost``/``127.0.0.1``/``::1`` only when
+      ``allow_insecure_local=True``.
+    """
     if not base_url or not isinstance(base_url, str):
         raise ConfigError("base_url must be a non-empty string")
     cleaned = base_url.strip().rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(
+            "base_url must not contain embedded userinfo (username/password)"
+        )
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
 
     if scheme == "https":
         if not host:
             raise ConfigError(f"Invalid https base_url (missing host): {base_url}")
+        if not allow_custom_host and host not in DEFAULT_ALLOWED_HTTPS_HOSTS:
+            raise ConfigError(
+                f"HTTPS host {host!r} is not in the default allowlist "
+                f"{sorted(DEFAULT_ALLOWED_HTTPS_HOSTS)}; pass --allow-custom-host "
+                "or set allow_custom_host=true to opt in."
+            )
         return cleaned
 
     if scheme == "http":
@@ -309,9 +345,16 @@ def load_config(
     allow_insecure_local = _parse_bool(
         _pick("allow_insecure_local", "DEEPSEEK_ALLOW_INSECURE_LOCAL", False)
     )
-    base_url = validate_base_url(base_url_raw, allow_insecure_local=allow_insecure_local)
+    allow_custom_host = _parse_bool(
+        _pick("allow_custom_host", "DEEPSEEK_ALLOW_CUSTOM_HOST", False)
+    )
+    base_url = validate_base_url(
+        base_url_raw,
+        allow_insecure_local=allow_insecure_local,
+        allow_custom_host=allow_custom_host,
+    )
 
-    auto_max_tokens_param = default_max_tokens_param_for_url(base_url)
+    auto_max_tokens_param = default_max_tokens_param(provider, base_url)
     max_tokens_param = str(
         _pick("max_tokens_param", "DEEPSEEK_MAX_TOKENS_PARAM", auto_max_tokens_param)
     ).strip()
@@ -364,6 +407,7 @@ def load_config(
         pricing=pricing,
         budget=budget,
         max_tokens_param=max_tokens_param,
+        allow_custom_host=allow_custom_host,
         max_retries=max_retries,
         retry_base_delay=retry_base_delay,
     )

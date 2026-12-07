@@ -18,6 +18,8 @@ from .config import (
 )
 from .redactor import MaskedSecret, SecretRedactor
 
+_MALFORMED_BODY_EXCERPT_LIMIT = 512
+
 
 class DSClientError(RuntimeError):
     """Base client error; messages are always redacted."""
@@ -40,12 +42,12 @@ class DSHTTPError(DSClientError):
 
 
 class DSTransportError(DSClientError):
-    """Network / timeout error.
+    """Network / timeout / malformed-200 error.
 
     ``request_sent_unknown`` is True whenever the request may already have
-    reached the server (timeout, disconnect while reading, etc.) and False ONLY
-    when we can prove the request was never transmitted (DNS failure,
-    connection refused).
+    reached the server (timeout, disconnect while reading, malformed 200 body)
+    and False ONLY when we can prove the request was never transmitted (DNS
+    failure, connection refused).
     """
 
     def __init__(
@@ -85,6 +87,18 @@ def _is_definitely_unsent(reason: Any) -> bool:
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
 
 
+def _extract_error_usage(err_json: Any) -> Mapping[str, Any] | None:
+    """Extract usage dict from top-level ``usage`` or nested ``error.usage``."""
+    if not isinstance(err_json, Mapping):
+        return None
+    if isinstance(err_json.get("usage"), Mapping):
+        return err_json["usage"]
+    nested = err_json.get("error")
+    if isinstance(nested, Mapping) and isinstance(nested.get("usage"), Mapping):
+        return nested["usage"]
+    return None
+
+
 @dataclass(frozen=True)
 class BalanceCheckResult:
     """Result of pre-batch balance check."""
@@ -115,6 +129,8 @@ def _parse_sse_stream(raw_lines: Sequence[bytes]) -> dict[str, Any]:
         if payload == "[DONE]":
             break
         chunk = json.loads(payload)
+        if not isinstance(chunk, dict):
+            raise ValueError("SSE data chunk must be a JSON object")
         if chunk.get("id") and resp_id is None:
             resp_id = chunk["id"]
         if chunk.get("model"):
@@ -215,7 +231,7 @@ class DSClient:
             "messages": [dict(m) for m in messages],
             self.config.max_tokens_param: int(max_completion_tokens),
         }
-        if self.config.provider == PROVIDER_HUAWEI_MAAS and self.config.thinking:
+        if self.config.thinking:
             payload["thinking"] = {"type": self.config.thinking}
         if tools is not None:
             payload["tools"] = [dict(t) for t in tools]
@@ -265,10 +281,37 @@ class DSClient:
                 content_type = (resp.headers.get("Content-Type") or "").lower()
                 if stream or "text/event-stream" in content_type:
                     lines = resp.readlines()
-                    parsed = _parse_sse_stream(lines)
+                    try:
+                        parsed = _parse_sse_stream(lines)
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        raw_excerpt = b"".join(lines).decode("utf-8", errors="replace")[
+                            :_MALFORMED_BODY_EXCERPT_LIMIT
+                        ]
+                        redacted_excerpt = self.redactor.redact_text(raw_excerpt)
+                        raise DSTransportError(
+                            self.redactor.redact_text(
+                                f"Malformed HTTP 200 SSE response: {exc}; body={redacted_excerpt}"
+                            ),
+                            is_timeout=False,
+                            request_sent_unknown=True,
+                        ) from None
                 else:
                     body = resp.read().decode("utf-8", errors="replace")
-                    parsed = json.loads(body)
+                    try:
+                        parsed = json.loads(body)
+                        if not isinstance(parsed, dict):
+                            raise ValueError("HTTP 200 JSON body must be an object")
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        redacted_excerpt = self.redactor.redact_text(
+                            body[:_MALFORMED_BODY_EXCERPT_LIMIT]
+                        )
+                        raise DSTransportError(
+                            self.redactor.redact_text(
+                                f"Malformed HTTP 200 JSON response: {exc}; body={redacted_excerpt}"
+                            ),
+                            is_timeout=False,
+                            request_sent_unknown=True,
+                        ) from None
         except urllib.error.HTTPError as exc:
             raw_body = ""
             try:
@@ -279,10 +322,7 @@ class DSClient:
             usage = None
             try:
                 err_json = json.loads(raw_body)
-                if isinstance(err_json, Mapping) and isinstance(
-                    err_json.get("usage"), Mapping
-                ):
-                    usage = err_json["usage"]
+                usage = _extract_error_usage(err_json)
             except Exception:
                 pass
             detail = redacted_body or self.redactor.redact_text(str(exc.reason))
@@ -340,6 +380,8 @@ class DSClient:
             with self._opener.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 data = json.loads(body)
+                if not isinstance(data, dict):
+                    raise ValueError("Balance JSON body must be an object")
         except urllib.error.HTTPError as exc:
             raw_body = ""
             try:
@@ -347,14 +389,24 @@ class DSClient:
             except Exception:
                 pass
             redacted_body = self.redactor.redact_text(raw_body)
+            detail = redacted_body or self.redactor.redact_text(str(exc.reason))
             raise DSHTTPError(
                 status_code=exc.code,
                 message=self.redactor.redact_text(
-                    f"Balance HTTP {exc.code}: {redacted_body}"
+                    f"Balance HTTP {exc.code}: {detail}"
                 ),
                 redacted_body=redacted_body,
             ) from None
-        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+        except (
+            TimeoutError,
+            socket.timeout,
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ConnectionError,
+            OSError,
+            json.JSONDecodeError,
+            ValueError,
+        ) as exc:
             raise DSTransportError(
                 self.redactor.redact_text(f"Balance transport error: {exc}"),
                 is_timeout=isinstance(exc, (TimeoutError, socket.timeout)),

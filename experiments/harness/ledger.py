@@ -1,10 +1,12 @@
 """Decimal billing ledger, dual-provider usage parser, dynamic token cap,
 cross-platform file locking, atomic reserve/settle, conservative fallback,
-and crash recovery.
+and crash-safe tail repair + recovery.
 """
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import math
 import os
@@ -29,7 +31,12 @@ else:
 
 
 class LedgerCorruptionError(RuntimeError):
-    """Raised when a non-trailing corrupted JSON line is found in the ledger."""
+    """Raised when a corrupted or non-object JSON line is found in the ledger."""
+
+
+def _is_windows_lock_contention(exc: OSError) -> bool:
+    winerr = getattr(exc, "winerror", None)
+    return exc.errno in (errno.EACCES, errno.EAGAIN) or winerr in (32, 33)
 
 
 class FileLock:
@@ -46,14 +53,22 @@ class FileLock:
         self._fd = fd
         if os.name == "nt":
             if os.fstat(fd).st_size == 0:
-                os.write(fd, b"0")
+                try:
+                    os.write(fd, b"0")
+                except OSError:
+                    # Another process may already hold a lock on byte 0.
+                    pass
             deadline = time.monotonic() + self.timeout
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    if not _is_windows_lock_contention(exc):
+                        os.close(fd)
+                        self._fd = None
+                        raise
                     if time.monotonic() >= deadline:
                         os.close(fd)
                         self._fd = None
@@ -359,8 +374,11 @@ class BudgetReport:
 class BudgetStoppedError(RuntimeError):
     """Raised when a request is blocked by budget circuit-breaker rules."""
 
-    def __init__(self, report: BudgetReport) -> None:
+    def __init__(
+        self, report: BudgetReport, triggering_result: Any = None
+    ) -> None:
         self.report = report
+        self.triggering_result = triggering_result
         super().__init__(report.format_text())
 
 
@@ -377,6 +395,8 @@ class Reservation:
     effective_max_completion_tokens: int
     reserved_cost_cny: Decimal
     was_shrunk: bool
+    model: str = ""
+    max_tokens_param: str = ""
 
 
 @dataclass(frozen=True)
@@ -391,26 +411,74 @@ class LedgerSnapshot:
     over_reservations_by_exp: dict[str, int]
     cap_exceeded_experiments: frozenset[str]
     open_reservations: dict[str, dict[str, Any]]
+    cap_exceeded_profiles: frozenset[tuple[str, str, str]] = frozenset()
 
 
 def _append_jsonl_fsync(path: Path, record: Mapping[str, Any]) -> None:
-    """Append a JSONL record with flush+fsync, ensuring a leading newline if the
-    file currently ends with an unterminated partial line from a prior crash.
-    """
+    """Append a single JSONL record with flush+fsync (caller handles crash-repair under lock)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    need_leading_newline = False
-    if path.exists() and path.stat().st_size > 0:
-        with open(path, "rb") as rf:
-            rf.seek(-1, os.SEEK_END)
-            if rf.read(1) != b"\n":
-                need_leading_newline = True
-
-    prefix = "\n" if need_leading_newline else ""
-    line = prefix + json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     with open(path, "a", encoding="utf-8") as f:
         f.write(line)
         f.flush()
         os.fsync(f.fileno())
+
+
+def repair_trailing_partial_line(
+    path: Path,
+    *,
+    write_crash_record: bool = False,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Quarantine and truncate an unterminated trailing partial line (must hold FileLock).
+
+    If ``path`` exists, is non-empty, and its last byte is not ``\\n`` (e.g. from a
+    mid-write crash or trailing NUL bytes):
+    1. Save the trailing bytes after the last ``\\n`` verbatim to sibling file
+       ``<path.name>.crash-<timestamp>`` with flush+fsync.
+    2. Truncate ``path`` to immediately after the last ``\\n`` (or 0 bytes if no
+       newline exists) with flush+fsync.
+    3. When ``write_crash_record=True`` (for ``ledger.jsonl``), append a structured
+       ``crash_repair`` audit entry.
+    """
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    if not data or data[-1:] == b"\n":
+        return None
+
+    last_nl = data.rfind(b"\n")
+    good_len = last_nl + 1 if last_nl != -1 else 0
+    discarded = data[good_len:]
+
+    ts = now_utc or datetime.now(timezone.utc)
+    ts_tag = ts.strftime("%Y%m%dT%H%M%S%fZ")
+    crash_path = path.with_name(f"{path.name}.crash-{ts_tag}")
+    suffix = 1
+    while crash_path.exists():
+        crash_path = path.with_name(f"{path.name}.crash-{ts_tag}-{suffix}")
+        suffix += 1
+
+    with open(crash_path, "wb") as cf:
+        cf.write(discarded)
+        cf.flush()
+        os.fsync(cf.fileno())
+
+    with open(path, "r+b") as pf:
+        pf.truncate(good_len)
+        pf.flush()
+        os.fsync(pf.fileno())
+
+    repair_rec = {
+        "entry_type": "crash_repair",
+        "timestamp_utc": ts.isoformat(),
+        "discarded_bytes": len(discarded),
+        "discarded_sha256": hashlib.sha256(discarded).hexdigest(),
+        "crash_file": crash_path.name,
+    }
+    if write_crash_record:
+        _append_jsonl_fsync(path, repair_rec)
+    return repair_rec
 
 
 class BudgetLedger:
@@ -432,19 +500,22 @@ class BudgetLedger:
     def _now(self) -> datetime:
         return self._clock()
 
+    def _repair_unlocked(self) -> dict[str, Any] | None:
+        return repair_trailing_partial_line(
+            self.ledger_path,
+            write_crash_record=True,
+            now_utc=self._now(),
+        )
+
     def _read_snapshot_unlocked(self) -> LedgerSnapshot:
         reserves: dict[str, dict[str, Any]] = {}
         settled: dict[str, dict[str, Any]] = {}
         run_status: dict[tuple[str, str], str] = {}
 
         if self.ledger_path.exists():
+            self._repair_unlocked()
             with open(self.ledger_path, "r", encoding="utf-8") as f:
                 raw_lines = f.readlines()
-
-            last_non_empty_idx = -1
-            for i, rl in enumerate(raw_lines):
-                if rl.strip():
-                    last_non_empty_idx = i
 
             for idx, raw_line in enumerate(raw_lines):
                 line = raw_line.strip()
@@ -453,19 +524,13 @@ class BudgetLedger:
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    if idx < last_non_empty_idx:
-                        raise LedgerCorruptionError(
-                            f"账本第 {idx + 1} 行 JSON 损坏（非文件末尾），拒绝启动以防少记: {exc}"
-                        ) from exc
-                    # Trailing partial line from hard crash -> ignore only this last line;
-                    # its open reserve stays counted at full reserved cost.
-                    continue
+                    raise LedgerCorruptionError(
+                        f"账本第 {idx + 1} 行 JSON 损坏，拒绝启动以防少记: {exc}"
+                    ) from exc
                 if not isinstance(rec, dict):
-                    if idx < last_non_empty_idx:
-                        raise LedgerCorruptionError(
-                            f"账本第 {idx + 1} 行非 JSON 对象（非文件末尾），拒绝启动以防少记"
-                        )
-                    continue
+                    raise LedgerCorruptionError(
+                        f"账本第 {idx + 1} 行非 JSON 对象，拒绝启动以防少记"
+                    )
                 etype = rec.get("entry_type")
                 if etype == "reserve":
                     reserves[rec["reservation_id"]] = rec
@@ -480,7 +545,21 @@ class BudgetLedger:
         run_spent: dict[tuple[str, str], Decimal] = {}
         over_by_exp: dict[str, int] = {}
         cap_exceeded_exps: set[str] = set()
+        cap_exceeded_profiles: set[tuple[str, str, str]] = set()
         open_res: dict[str, dict[str, Any]] = {}
+
+        def _record_cap_exceeded(srec: Mapping[str, Any], res: Mapping[str, Any] | None) -> None:
+            exp_id = str(srec["experiment_id"])
+            cap_exceeded_exps.add(exp_id)
+            prov = str(srec.get("provider") or (res.get("provider") if res else "") or "")
+            mod = str(srec.get("model") or (res.get("model") if res else "") or "")
+            param = str(
+                srec.get("max_tokens_param")
+                or (res.get("max_tokens_param") if res else "")
+                or ""
+            )
+            if prov and mod and param:
+                cap_exceeded_profiles.add((prov, mod, param))
 
         for res_id, res in reserves.items():
             exp_id = str(res["experiment_id"])
@@ -492,7 +571,7 @@ class BudgetLedger:
                 if srec.get("over_reservation"):
                     over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
                 if srec.get("completion_cap_exceeded"):
-                    cap_exceeded_exps.add(exp_id)
+                    _record_cap_exceeded(srec, res)
             else:
                 cost = Decimal(str(res["reserved_cost_cny"]))
                 open_res[res_id] = res
@@ -509,7 +588,7 @@ class BudgetLedger:
                 if srec.get("over_reservation"):
                     over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
                 if srec.get("completion_cap_exceeded"):
-                    cap_exceeded_exps.add(exp_id)
+                    _record_cap_exceeded(srec, None)
                 total_spent += cost
                 exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
                 run_spent[run_key] = run_spent.get(run_key, Decimal("0")) + cost
@@ -531,6 +610,7 @@ class BudgetLedger:
             over_reservations_by_exp=over_by_exp,
             cap_exceeded_experiments=frozenset(cap_exceeded_exps),
             open_reservations=open_res,
+            cap_exceeded_profiles=frozenset(cap_exceeded_profiles),
         )
 
     def snapshot(self) -> LedgerSnapshot:
@@ -562,7 +642,11 @@ class BudgetLedger:
         )
 
     def reconcile_from_rawlog(self, rawlog_path: str | Path) -> int:
-        """On startup, settle any open reservation whose response exists in rawlog."""
+        """On startup, settle any open reservation whose response exists in rawlog.
+
+        Recovers both exact actual cost (preventing under-billing when actual >
+        reserved) and ``completion_cap_exceeded`` / profile flags.
+        """
         rpath = Path(rawlog_path)
         if not rpath.exists():
             return 0
@@ -573,18 +657,22 @@ class BudgetLedger:
                 return 0
 
             raw_by_res: dict[str, dict[str, Any]] = {}
-            with open(rpath, "r", encoding="utf-8") as f:
-                for raw_line in f:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    rid = rec.get("reservation_id")
-                    if rid in snap.open_reservations:
-                        raw_by_res[rid] = rec
+            with FileLock(Path(f"{rpath}.lock")):
+                repair_trailing_partial_line(rpath, write_crash_record=False)
+                with open(rpath, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        rid = rec.get("reservation_id")
+                        if rid in snap.open_reservations:
+                            raw_by_res[rid] = rec
 
             reconciled = 0
             for rid, res in snap.open_reservations.items():
@@ -594,8 +682,13 @@ class BudgetLedger:
                 if raw_rec.get("cost_cny") is not None:
                     actual_cost = Decimal(str(raw_rec["cost_cny"]))
                     reserved_cost = Decimal(str(res["reserved_cost_cny"]))
-                    over_res = actual_cost > reserved_cost
-                    over_cny = (actual_cost - reserved_cost) if over_res else Decimal("0")
+                    cap_exceeded = bool(raw_rec.get("completion_cap_exceeded", False))
+                    over_res = (actual_cost > reserved_cost) or cap_exceeded
+                    over_cny = (
+                        (actual_cost - reserved_cost)
+                        if actual_cost > reserved_cost
+                        else Decimal("0")
+                    )
                     entry = {
                         "entry_type": "settle",
                         "timestamp_utc": self._now().isoformat(),
@@ -603,10 +696,17 @@ class BudgetLedger:
                         "experiment_id": res["experiment_id"],
                         "run_id": res["run_id"],
                         "provider": res["provider"],
+                        "model": raw_rec.get("request_model") or res.get("model", ""),
+                        "max_tokens_param": raw_rec.get("max_tokens_param")
+                        or res.get("max_tokens_param", ""),
                         "reserved_cost_cny": str(reserved_cost),
                         "actual_cost_cny": str(actual_cost),
                         "over_reservation": over_res,
                         "over_reservation_cny": str(over_cny),
+                        "completion_cap_exceeded": cap_exceeded,
+                        "conservative_settlement": bool(
+                            raw_rec.get("conservative_settlement", False)
+                        ),
                         "reconciled_from_rawlog": True,
                     }
                     _append_jsonl_fsync(self.ledger_path, entry)
@@ -621,10 +721,13 @@ class BudgetLedger:
         messages: Sequence[Mapping[str, Any]],
         requested_max_completion_tokens: int,
         tools: Sequence[Mapping[str, Any]] | None = None,
+        model: str = "",
+        max_tokens_param: str = "",
     ) -> Reservation:
         """Atomically check 3-tier budget caps (with 2% total safety margin,
-        output-cap-violation stop, and over-reservation breaker), dynamically
-        shrink max_completion_tokens, and persist a worst-case reservation.
+        experiment & global profile output-cap-violation stop, and over-reservation
+        breaker), dynamically shrink max_completion_tokens, and persist a worst-case
+        reservation.
         """
         price = self.pricing.get(provider)
         est_input = estimate_input_tokens(messages, tools=tools)
@@ -640,11 +743,14 @@ class BudgetLedger:
             run_spent = snap.run_spent_cny.get((experiment_id, run_id), Decimal("0"))
             exp_over_cnt = snap.over_reservations_by_exp.get(experiment_id, 0)
 
-            if experiment_id in snap.cap_exceeded_experiments:
+            profile_key = (provider, model, max_tokens_param)
+            if experiment_id in snap.cap_exceeded_experiments or (
+                model and max_tokens_param and profile_key in snap.cap_exceeded_profiles
+            ):
                 raise BudgetStoppedError(
                     self.build_report(
                         experiment_id,
-                        "预算停止：服务端曾忽略输出上限（completion_tokens 超过请求上限），本实验已停止",
+                        "预算停止：服务端曾忽略输出上限（completion_tokens 超过请求上限），已全局/本实验停止",
                         snap,
                     )
                 )
@@ -716,6 +822,8 @@ class BudgetLedger:
                 "experiment_id": experiment_id,
                 "run_id": run_id,
                 "provider": provider,
+                "model": model,
+                "max_tokens_param": max_tokens_param,
                 "est_input_tokens": est_input,
                 "requested_max_completion_tokens": requested_max_completion_tokens,
                 "effective_max_completion_tokens": effective_max,
@@ -733,17 +841,17 @@ class BudgetLedger:
                 effective_max_completion_tokens=effective_max,
                 reserved_cost_cny=reserved_cost,
                 was_shrunk=effective_max < requested_max_completion_tokens,
+                model=model,
+                max_tokens_param=max_tokens_param,
             )
 
-    def settle_reservation(
+    def compute_settlement(
         self,
         reservation: Reservation,
         parsed_usage: ParsedUsage,
         now_utc: datetime | None = None,
     ) -> SettlementResult:
-        """Settle a reservation with exact actual cost (applying conservative floor
-        on unknown usage, flagging over-reservations, and flagging output-cap violations).
-        """
+        """Pure settlement calculation (no disk write) so rawlog can be written first."""
         ts = now_utc or self._now()
         computed_cost, peak = calculate_cost_cny(
             parsed_usage, self.pricing, reservation.provider, now_utc=ts
@@ -756,37 +864,13 @@ class BudgetLedger:
         else:
             actual_cost = computed_cost
 
-        cap_exceeded = (
-            parsed_usage.output_tokens > reservation.effective_max_completion_tokens
+        cap_limit = (
+            reservation.effective_max_completion_tokens
+            + self.budget.cap_exceeded_tolerance
         )
+        cap_exceeded = parsed_usage.output_tokens > cap_limit
         over_res = (actual_cost > reservation.reserved_cost_cny) or cap_exceeded
         over_res_cny = max(Decimal("0"), actual_cost - reservation.reserved_cost_cny)
-
-        record = {
-            "entry_type": "settle",
-            "timestamp_utc": ts.isoformat(),
-            "reservation_id": reservation.reservation_id,
-            "experiment_id": reservation.experiment_id,
-            "run_id": reservation.run_id,
-            "provider": reservation.provider,
-            "hit_tokens": parsed_usage.hit_tokens,
-            "miss_tokens": parsed_usage.miss_tokens,
-            "output_tokens": parsed_usage.output_tokens,
-            "reasoning_tokens": parsed_usage.reasoning_tokens,
-            "usage_schema": parsed_usage.schema,
-            "warning": parsed_usage.warning,
-            "is_peak_utc": peak,
-            "effective_max_completion_tokens": reservation.effective_max_completion_tokens,
-            "reserved_cost_cny": str(reservation.reserved_cost_cny),
-            "actual_cost_cny": str(actual_cost),
-            "over_reservation": over_res,
-            "over_reservation_cny": str(over_res_cny),
-            "completion_cap_exceeded": cap_exceeded,
-            "conservative_settlement": settlement_note is not None,
-            "settlement_note": settlement_note,
-        }
-        with FileLock(self.lock_path):
-            _append_jsonl_fsync(self.ledger_path, record)
 
         return SettlementResult(
             actual_cost_cny=actual_cost,
@@ -799,37 +883,14 @@ class BudgetLedger:
             settlement_note=settlement_note,
         )
 
-    def settle_conservative_reservation(
+    def compute_conservative_settlement(
         self,
         reservation: Reservation,
-        reason: str = CONSERVATIVE_SETTLEMENT_NOTE,
         now_utc: datetime | None = None,
     ) -> SettlementResult:
-        """Settle an uncertain error (timeout, disconnect, redirect, 5xx/429 without usage)
-        conservatively at the full reserved cost so the ledger never under-counts.
-        """
+        """Pure conservative settlement calculation (no disk write)."""
         ts = now_utc or self._now()
         peak = is_peak_utc(ts)
-        record = {
-            "entry_type": "settle",
-            "timestamp_utc": ts.isoformat(),
-            "reservation_id": reservation.reservation_id,
-            "experiment_id": reservation.experiment_id,
-            "run_id": reservation.run_id,
-            "provider": reservation.provider,
-            "is_peak_utc": peak,
-            "reserved_cost_cny": str(reservation.reserved_cost_cny),
-            "actual_cost_cny": str(reservation.reserved_cost_cny),
-            "over_reservation": False,
-            "over_reservation_cny": "0",
-            "completion_cap_exceeded": False,
-            "conservative_settlement": True,
-            "settlement_note": CONSERVATIVE_SETTLEMENT_NOTE,
-            "reason": reason,
-        }
-        with FileLock(self.lock_path):
-            _append_jsonl_fsync(self.ledger_path, record)
-
         return SettlementResult(
             actual_cost_cny=reservation.reserved_cost_cny,
             reserved_cost_cny=reservation.reserved_cost_cny,
@@ -841,6 +902,84 @@ class BudgetLedger:
             settlement_note=CONSERVATIVE_SETTLEMENT_NOTE,
         )
 
+    def settle_reservation(
+        self,
+        reservation: Reservation,
+        parsed_usage: ParsedUsage,
+        now_utc: datetime | None = None,
+    ) -> SettlementResult:
+        """Settle a reservation with exact actual cost (applying conservative floor
+        on unknown usage, flagging over-reservations, and flagging output-cap violations).
+        """
+        ts = now_utc or self._now()
+        result = self.compute_settlement(reservation, parsed_usage, now_utc=ts)
+        record = {
+            "entry_type": "settle",
+            "timestamp_utc": ts.isoformat(),
+            "reservation_id": reservation.reservation_id,
+            "experiment_id": reservation.experiment_id,
+            "run_id": reservation.run_id,
+            "provider": reservation.provider,
+            "model": reservation.model,
+            "max_tokens_param": reservation.max_tokens_param,
+            "hit_tokens": parsed_usage.hit_tokens,
+            "miss_tokens": parsed_usage.miss_tokens,
+            "output_tokens": parsed_usage.output_tokens,
+            "reasoning_tokens": parsed_usage.reasoning_tokens,
+            "usage_schema": parsed_usage.schema,
+            "warning": parsed_usage.warning,
+            "is_peak_utc": result.is_peak_utc,
+            "effective_max_completion_tokens": reservation.effective_max_completion_tokens,
+            "reserved_cost_cny": str(result.reserved_cost_cny),
+            "actual_cost_cny": str(result.actual_cost_cny),
+            "over_reservation": result.over_reservation,
+            "over_reservation_cny": str(result.over_reservation_cny),
+            "completion_cap_exceeded": result.completion_cap_exceeded,
+            "conservative_settlement": result.conservative_settlement,
+            "settlement_note": result.settlement_note,
+        }
+        with FileLock(self.lock_path):
+            self._repair_unlocked()
+            _append_jsonl_fsync(self.ledger_path, record)
+
+        return result
+
+    def settle_conservative_reservation(
+        self,
+        reservation: Reservation,
+        reason: str = CONSERVATIVE_SETTLEMENT_NOTE,
+        now_utc: datetime | None = None,
+    ) -> SettlementResult:
+        """Settle an uncertain error (timeout, disconnect, redirect, 5xx/429 without usage)
+        conservatively at the full reserved cost so the ledger never under-counts.
+        """
+        ts = now_utc or self._now()
+        result = self.compute_conservative_settlement(reservation, now_utc=ts)
+        record = {
+            "entry_type": "settle",
+            "timestamp_utc": ts.isoformat(),
+            "reservation_id": reservation.reservation_id,
+            "experiment_id": reservation.experiment_id,
+            "run_id": reservation.run_id,
+            "provider": reservation.provider,
+            "model": reservation.model,
+            "max_tokens_param": reservation.max_tokens_param,
+            "is_peak_utc": result.is_peak_utc,
+            "reserved_cost_cny": str(result.reserved_cost_cny),
+            "actual_cost_cny": str(result.actual_cost_cny),
+            "over_reservation": False,
+            "over_reservation_cny": "0",
+            "completion_cap_exceeded": False,
+            "conservative_settlement": True,
+            "settlement_note": CONSERVATIVE_SETTLEMENT_NOTE,
+            "reason": reason,
+        }
+        with FileLock(self.lock_path):
+            self._repair_unlocked()
+            _append_jsonl_fsync(self.ledger_path, record)
+
+        return result
+
     def release_reservation(self, reservation: Reservation, reason: str) -> None:
         """Release a reservation ONLY when the request definitely was not billed."""
         record = {
@@ -850,6 +989,8 @@ class BudgetLedger:
             "experiment_id": reservation.experiment_id,
             "run_id": reservation.run_id,
             "provider": reservation.provider,
+            "model": reservation.model,
+            "max_tokens_param": reservation.max_tokens_param,
             "reserved_cost_cny": str(reservation.reserved_cost_cny),
             "actual_cost_cny": "0",
             "over_reservation": False,
@@ -858,6 +999,7 @@ class BudgetLedger:
             "reason": reason,
         }
         with FileLock(self.lock_path):
+            self._repair_unlocked()
             _append_jsonl_fsync(self.ledger_path, record)
 
     def record_run_outcome(
@@ -872,4 +1014,5 @@ class BudgetLedger:
             "status": status,
         }
         with FileLock(self.lock_path):
+            self._repair_unlocked()
             _append_jsonl_fsync(self.ledger_path, record)

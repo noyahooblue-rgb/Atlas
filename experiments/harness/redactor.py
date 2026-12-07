@@ -2,8 +2,9 @@
 
 Huawei ModelArts MaaS API keys are 86-character opaque strings that do NOT start
 with ``sk-``. SecretRedactor therefore redacts by exact secret value (raw,
-URL-encoded, Base64-encoded, and split/truncated halves) in addition to standard
-Authorization Bearer header patterns.
+URL-encoded with upper/lowercase hex, Base64-encoded including Basic auth and
+offset-aligned variants, and split/sliding slices) in addition to standard
+Authorization Bearer/Basic header patterns.
 """
 
 from __future__ import annotations
@@ -19,10 +20,11 @@ _SENSITIVE_HEADER_KEYS = frozenset(
     {"authorization", "x-api-key", "api-key", "api_key", "proxy-authorization"}
 )
 _BEARER_PATTERN = re.compile(
-    r"(Authorization\s*[:=]\s*[\"']?Bearer\s+)([^\s\"',;}\]]+)",
+    r"(Authorization\s*[:=]\s*[\"']?(?:Bearer|Basic)\s+)([^\s\"',;}\]]+)",
     re.IGNORECASE,
 )
 _SK_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+_PCT_UPPER_PATTERN = re.compile(r"%[0-9A-F]{2}")
 
 
 class MaskedSecret:
@@ -57,8 +59,12 @@ class MaskedSecret:
         return False
 
 
+def _lowercase_percent_hex(encoded: str) -> str:
+    return _PCT_UPPER_PATTERN.sub(lambda m: m.group(0).lower(), encoded)
+
+
 def _derive_variants(secret: str) -> list[str]:
-    """Generate raw, encoded, and split/truncated variants of a secret."""
+    """Generate raw, encoded, Basic/offset Base64, and split/sliding variants."""
     if not secret:
         return []
 
@@ -70,8 +76,11 @@ def _derive_variants(secret: str) -> list[str]:
         variants.add(val)
         q1 = urllib.parse.quote(val, safe="")
         q2 = urllib.parse.quote_plus(val)
-        variants.add(q1)
-        variants.add(q2)
+        for q in (q1, q2):
+            variants.add(q)
+            q_low = _lowercase_percent_hex(q)
+            if q_low != q:
+                variants.add(q_low)
         b64_std = base64.b64encode(val.encode("utf-8")).decode("ascii")
         b64_url = base64.urlsafe_b64encode(val.encode("utf-8")).decode("ascii")
         for b in (b64_std, b64_std.rstrip("="), b64_url, b64_url.rstrip("=")):
@@ -80,6 +89,22 @@ def _derive_variants(secret: str) -> list[str]:
 
     _add_encodings(secret)
     _add_encodings(f"Bearer {secret}")
+    _add_encodings(f":{secret}")
+    _add_encodings(f"user:{secret}")
+
+    # Offset-aligned Base64 inner slices (1-byte and 2-byte prefix alignment)
+    # so Basic <any_user>:<secret> is caught regardless of username length.
+    raw_bytes = secret.encode("utf-8")
+    if len(raw_bytes) >= 12:
+        for offset in (1, 2):
+            for encoder in (base64.b64encode, base64.urlsafe_b64encode):
+                enc = encoder((b"A" * offset) + raw_bytes).decode("ascii").rstrip("=")
+                # First 4 chars mix prefix + first (3 - offset) bytes of secret.
+                # Trailing chars may mix final 1-2 bytes if not 3-byte aligned.
+                rem = (offset + len(raw_bytes)) % 3
+                inner = enc[4 : (len(enc) - 2 if rem != 0 else len(enc))]
+                if len(inner) >= _MIN_SPLIT_LEN:
+                    variants.add(inner)
 
     # Split halves (first half / second half) when >= 8 chars each.
     mid = len(secret) // 2
@@ -94,9 +119,10 @@ def _derive_variants(secret: str) -> list[str]:
         _add_encodings(secret[third : 2 * third])
         _add_encodings(secret[2 * third :])
 
-    # Fixed prefix/suffix slices (12 chars) for truncated log excerpts.
+    # Fixed prefix/suffix + sliding 12-char windows for keys >= 24 chars.
     if len(secret) >= 24:
-        _add_encodings(secret[:12])
+        for start in range(0, len(secret) - 12 + 1, 6):
+            _add_encodings(secret[start : start + 12])
         _add_encodings(secret[-12:])
 
     # Sort longest-first so full tokens are replaced before substrings.

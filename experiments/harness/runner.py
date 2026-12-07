@@ -22,7 +22,7 @@ from .redactor import MaskedSecret, SecretRedactor
 from .retry import RetryPolicy
 
 # HTTP status codes where the server explicitly rejected the request before billing.
-_EXPLICIT_UNBILLED_HTTP_CODES = frozenset({400, 401, 403, 404})
+_EXPLICIT_UNBILLED_HTTP_CODES = frozenset({400, 401, 402, 403, 404, 413, 422})
 
 
 @dataclass(frozen=True)
@@ -140,6 +140,8 @@ class ExperimentRunner:
                     messages=messages,
                     requested_max_completion_tokens=req_max,
                     tools=tools,
+                    model=self.config.model,
+                    max_tokens_param=self.config.max_tokens_param,
                 )
             except BudgetStoppedError as exc:
                 self.rawlog.append(
@@ -152,6 +154,7 @@ class ExperimentRunner:
                         "provider": self.config.provider,
                         "base_url": self.config.base_url,
                         "request_model": self.config.model,
+                        "max_tokens_param": self.config.max_tokens_param,
                         "error": exc.report.reason,
                         "budget_report": exc.report.to_dict(),
                     }
@@ -175,41 +178,49 @@ class ExperimentRunner:
                 last_error = self.redactor.redact_exception(exc)
                 parsed_err_usage: ParsedUsage | None = None
                 settlement: SettlementResult | None = None
+                action: str  # "settle_usage" | "release" | "settle_conservative"
+                action_reason = ""
 
-                if isinstance(exc, DSHTTPError) and exc.usage is not None:
+                # S2-new: HTTP 3xx MUST always settle conservatively and ignore any body usage.
+                if isinstance(exc, DSHTTPError) and 300 <= exc.status_code < 400:
+                    settlement = self.ledger.compute_conservative_settlement(
+                        reservation, now_utc=attempt_ts
+                    )
+                    action = "settle_conservative"
+                    action_reason = f"http_{exc.status_code}_redirect_blocked"
+                elif isinstance(exc, DSHTTPError) and exc.usage is not None:
                     parsed_err_usage = parse_usage(
                         exc.usage, fallback_input_tokens=reservation.est_input_tokens
                     )
-                    settlement = self.ledger.settle_reservation(
+                    settlement = self.ledger.compute_settlement(
                         reservation, parsed_err_usage, now_utc=attempt_ts
                     )
-                    total_run_cost += settlement.actual_cost_cny
+                    action = "settle_usage"
                 elif (
                     isinstance(exc, DSHTTPError)
                     and exc.status_code in _EXPLICIT_UNBILLED_HTTP_CODES
                 ):
-                    self.ledger.release_reservation(
-                        reservation, reason=f"http_{exc.status_code}_unbilled"
-                    )
+                    action = "release"
+                    action_reason = f"http_{exc.status_code}_unbilled"
                 elif isinstance(exc, DSTransportError) and not exc.request_sent_unknown:
-                    self.ledger.release_reservation(
-                        reservation, reason="transport_definitely_unsent"
-                    )
+                    action = "release"
+                    action_reason = "transport_definitely_unsent"
                 else:
-                    # Timeout, disconnect, redirect (3xx), 5xx/429 without usage:
+                    # Timeout, disconnect, malformed 200, 5xx/429 without usage:
                     # settle conservatively at reserved cost.
-                    settlement = self.ledger.settle_conservative_reservation(
-                        reservation,
-                        reason=f"attempt_{attempt}_uncertain_error",
-                        now_utc=attempt_ts,
+                    settlement = self.ledger.compute_conservative_settlement(
+                        reservation, now_utc=attempt_ts
                     )
-                    total_run_cost += settlement.actual_cost_cny
+                    action = "settle_conservative"
+                    action_reason = f"attempt_{attempt}_uncertain_error"
 
                 will_retry = (
                     self.retry_policy.is_retryable(exc)
                     and consecutive_failures < self.retry_policy.max_consecutive_failures
                 )
                 status = "retry_error" if will_retry else "failed"
+
+                # S1-new + S7: Write rawlog BEFORE ledger settle so crash recovery can reconcile.
                 self.rawlog.append(
                     {
                         "timestamp_utc": attempt_ts.isoformat(),
@@ -221,13 +232,14 @@ class ExperimentRunner:
                         "provider": self.config.provider,
                         "base_url": self.config.base_url,
                         "request_model": self.config.model,
+                        "max_tokens_param": self.config.max_tokens_param,
                         "est_input_tokens": reservation.est_input_tokens,
                         "effective_max_completion_tokens": reservation.effective_max_completion_tokens,
                         "http_status": exc.status_code if isinstance(exc, DSHTTPError) else None,
                         "error": last_error,
                         "response": (
                             {"usage": exc.usage, "body": exc.redacted_body}
-                            if isinstance(exc, DSHTTPError) and exc.usage is not None
+                            if action == "settle_usage" and isinstance(exc, DSHTTPError)
                             else None
                         ),
                         "usage": (
@@ -274,6 +286,20 @@ class ExperimentRunner:
                         ),
                     }
                 )
+
+                if action == "settle_usage" and parsed_err_usage is not None:
+                    settlement = self.ledger.settle_reservation(
+                        reservation, parsed_err_usage, now_utc=attempt_ts
+                    )
+                    total_run_cost += settlement.actual_cost_cny
+                elif action == "release":
+                    self.ledger.release_reservation(reservation, reason=action_reason)
+                else:
+                    settlement = self.ledger.settle_conservative_reservation(
+                        reservation, reason=action_reason, now_utc=attempt_ts
+                    )
+                    total_run_cost += settlement.actual_cost_cny
+
                 if will_retry:
                     self.retry_policy.wait(consecutive_failures)
                     continue
@@ -295,11 +321,11 @@ class ExperimentRunner:
                 resp_json.get("usage"),
                 fallback_input_tokens=reservation.est_input_tokens,
             )
-            settlement = self.ledger.settle_reservation(
+            settlement = self.ledger.compute_settlement(
                 reservation, parsed, now_utc=attempt_ts
             )
-            total_run_cost += settlement.actual_cost_cny
 
+            # S1-new + S7: Write rawlog BEFORE ledger settle so reconcile_from_rawlog is live.
             self.rawlog.append(
                 {
                     "timestamp_utc": attempt_ts.isoformat(),
@@ -311,6 +337,7 @@ class ExperimentRunner:
                     "provider": self.config.provider,
                     "base_url": self.config.base_url,
                     "request_model": self.config.model,
+                    "max_tokens_param": self.config.max_tokens_param,
                     "response_model": resp_json.get("model"),
                     "system_fingerprint": resp_json.get("system_fingerprint"),
                     "est_input_tokens": reservation.est_input_tokens,
@@ -335,6 +362,10 @@ class ExperimentRunner:
                     "is_peak_utc": settlement.is_peak_utc,
                 }
             )
+            settlement = self.ledger.settle_reservation(
+                reservation, parsed, now_utc=attempt_ts
+            )
+            total_run_cost += settlement.actual_cost_cny
             self.ledger.record_run_outcome(experiment_id, run_id, "ok")
 
             if settlement.completion_cap_exceeded:
@@ -342,10 +373,23 @@ class ExperimentRunner:
                     experiment_id,
                     reason=(
                         f"预算停止：服务端返回 completion_tokens={parsed.output_tokens} "
-                        f"超过本次请求上限 {reservation.effective_max_completion_tokens}，已按实际用量入账并立即停止本实验"
+                        f"超过本次请求上限 {reservation.effective_max_completion_tokens} "
+                        f"(容差 {self.config.budget.cap_exceeded_tolerance})，已按实际用量入账并立即停止"
                     ),
                 )
-                raise BudgetStoppedError(stop_report)
+                trigger_res = RunResult(
+                    experiment_id=experiment_id,
+                    run_id=run_id,
+                    status="ok",
+                    attempts=attempt,
+                    total_cost_cny=total_run_cost,
+                    effective_max_completion_tokens=last_eff_max,
+                    was_shrunk=last_shrunk,
+                    response=resp_json,
+                    usage=parsed,
+                    budget_report=stop_report,
+                )
+                raise BudgetStoppedError(stop_report, triggering_result=trigger_res)
 
             return RunResult(
                 experiment_id=experiment_id,
@@ -378,6 +422,20 @@ class ExperimentRunner:
                     budget_report=exc.report,
                     balance_check=None,
                 )
+            except (DSHTTPError, DSTransportError) as exc:
+                err_msg = self.redactor.redact_exception(exc)
+                stop_report = self.ledger.build_report(
+                    experiment_id,
+                    reason=f"批前余额检查失败（已中止批次）: {err_msg}",
+                )
+                return BatchResult(
+                    experiment_id=experiment_id,
+                    results=[],
+                    stopped_by_budget=True,
+                    budget_report=stop_report,
+                    balance_check=None,
+                    warnings=[err_msg],
+                )
 
         results: list[RunResult] = []
         warnings: list[str] = []
@@ -402,6 +460,8 @@ class ExperimentRunner:
                 if res.usage and res.usage.warning:
                     warnings.append(f"{run_id}: {res.usage.warning}")
             except BudgetStoppedError as exc:
+                if exc.triggering_result is not None:
+                    results.append(exc.triggering_result)
                 return BatchResult(
                     experiment_id=experiment_id,
                     results=results,

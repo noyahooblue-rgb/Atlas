@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -15,14 +14,18 @@ from .ledger import (
     UNKNOWN_USAGE_WARNING,
     FileLock,
     ParsedUsage,
+    _append_jsonl_fsync,
     calculate_cost_cny,
     parse_usage,
+    repair_trailing_partial_line,
 )
 from .redactor import SecretRedactor
 
 
 class RawLogger:
-    """Appends redacted request/response records to JSONL with flush + fsync."""
+    """Appends redacted request/response records to JSONL with lock, crash-repair,
+    and flush + fsync.
+    """
 
     def __init__(self, rawlog_path: str | Path, redactor: SecretRedactor) -> None:
         self.rawlog_path = Path(rawlog_path)
@@ -33,18 +36,8 @@ class RawLogger:
         sanitized = self.redactor.redact_obj(dict(record))
         self.rawlog_path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(self.lock_path):
-            need_leading_newline = False
-            if self.rawlog_path.exists() and self.rawlog_path.stat().st_size > 0:
-                with open(self.rawlog_path, "rb") as rf:
-                    rf.seek(-1, os.SEEK_END)
-                    if rf.read(1) != b"\n":
-                        need_leading_newline = True
-            prefix = "\n" if need_leading_newline else ""
-            line = prefix + json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")) + "\n"
-            with open(self.rawlog_path, "a", encoding="utf-8") as f:
-                f.write(line)
-                f.flush()
-                os.fsync(f.fileno())
+            repair_trailing_partial_line(self.rawlog_path, write_crash_record=False)
+            _append_jsonl_fsync(self.rawlog_path, sanitized)
         return sanitized
 
 
@@ -114,76 +107,80 @@ def recalculate_from_rawlog(
     warnings: list[str] = []
 
     if path.exists():
-        with open(path, "r", encoding="utf-8") as f:
-            for raw_line in f:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                total_records += 1
-                exp_id = str(rec.get("experiment_id", ""))
-                run_id = str(rec.get("run_id", ""))
-                status = str(rec.get("status", ""))
-                if status in ("ok", "failed"):
-                    run_final_status[(exp_id, run_id)] = status
+        lock_path = Path(f"{path}.lock")
+        with FileLock(lock_path):
+            repair_trailing_partial_line(path, write_crash_record=False)
+            raw_lines = path.read_text(encoding="utf-8").splitlines()
 
-                resp = rec.get("response")
-                raw_usage = resp.get("usage") if isinstance(resp, Mapping) else None
-                is_conservative = bool(rec.get("conservative_settlement", False))
-                has_bill = (
-                    raw_usage is not None
-                    or rec.get("cost_cny") is not None
-                    or is_conservative
+        for raw_line in raw_lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            total_records += 1
+            exp_id = str(rec.get("experiment_id", ""))
+            run_id = str(rec.get("run_id", ""))
+            status = str(rec.get("status", ""))
+            if status in ("ok", "failed"):
+                run_final_status[(exp_id, run_id)] = status
+
+            resp = rec.get("response")
+            raw_usage = resp.get("usage") if isinstance(resp, Mapping) else None
+            is_conservative = bool(rec.get("conservative_settlement", False))
+            has_bill = (
+                raw_usage is not None
+                or rec.get("cost_cny") is not None
+                or is_conservative
+            )
+            if not has_bill:
+                continue
+
+            billed_records += 1
+            provider = str(rec["provider"])
+            ts_str = rec.get("timestamp_utc")
+            ts = (
+                datetime.fromisoformat(ts_str)
+                if isinstance(ts_str, str)
+                else datetime.now(timezone.utc)
+            )
+            reserved_cny = (
+                Decimal(str(rec["reserved_cost_cny"]))
+                if rec.get("reserved_cost_cny") is not None
+                else None
+            )
+
+            if is_conservative and raw_usage is None and reserved_cny is not None:
+                recomputed = reserved_cny
+                conservative_count += 1
+            else:
+                est_in = int(rec.get("est_input_tokens", 0))
+                parsed: ParsedUsage = parse_usage(
+                    raw_usage, fallback_input_tokens=est_in
                 )
-                if not has_bill:
-                    continue
-
-                billed_records += 1
-                provider = str(rec["provider"])
-                ts_str = rec.get("timestamp_utc")
-                ts = (
-                    datetime.fromisoformat(ts_str)
-                    if isinstance(ts_str, str)
-                    else datetime.now(timezone.utc)
+                recomputed, _peak = calculate_cost_cny(
+                    parsed, pricing, provider, now_utc=ts
                 )
-                reserved_cny = (
-                    Decimal(str(rec["reserved_cost_cny"]))
-                    if rec.get("reserved_cost_cny") is not None
-                    else None
-                )
+                if parsed.warning == UNKNOWN_USAGE_WARNING:
+                    warnings.append(f"{run_id}: {parsed.warning}")
+                    if reserved_cny is not None:
+                        if reserved_cny > recomputed:
+                            conservative_count += 1
+                        recomputed = max(recomputed, reserved_cny)
+                total_hit += parsed.hit_tokens
+                total_miss += parsed.miss_tokens
+                total_out += parsed.output_tokens
+                total_reasoning += parsed.reasoning_tokens
 
-                if is_conservative and raw_usage is None and reserved_cny is not None:
-                    recomputed = reserved_cny
-                    conservative_count += 1
-                else:
-                    est_in = int(rec.get("est_input_tokens", 0))
-                    parsed: ParsedUsage = parse_usage(
-                        raw_usage, fallback_input_tokens=est_in
-                    )
-                    recomputed, _peak = calculate_cost_cny(
-                        parsed, pricing, provider, now_utc=ts
-                    )
-                    if parsed.warning == UNKNOWN_USAGE_WARNING:
-                        warnings.append(f"{run_id}: {parsed.warning}")
-                        if reserved_cny is not None:
-                            if reserved_cny > recomputed:
-                                conservative_count += 1
-                            recomputed = max(recomputed, reserved_cny)
-                    total_hit += parsed.hit_tokens
-                    total_miss += parsed.miss_tokens
-                    total_out += parsed.output_tokens
-                    total_reasoning += parsed.reasoning_tokens
+            if (reserved_cny is not None and recomputed > reserved_cny) or rec.get(
+                "completion_cap_exceeded"
+            ):
+                over_res_count += 1
 
-                if (reserved_cny is not None and recomputed > reserved_cny) or rec.get(
-                    "completion_cap_exceeded"
-                ):
-                    over_res_count += 1
-
-                total_cost += recomputed
-                if rec.get("cost_cny") is not None:
-                    recorded_cost += Decimal(str(rec["cost_cny"]))
-                cost_by_exp[exp_id] = cost_by_exp.get(exp_id, Decimal("0")) + recomputed
-                cost_by_run[run_id] = cost_by_run.get(run_id, Decimal("0")) + recomputed
+            total_cost += recomputed
+            if rec.get("cost_cny") is not None:
+                recorded_cost += Decimal(str(rec["cost_cny"]))
+            cost_by_exp[exp_id] = cost_by_exp.get(exp_id, Decimal("0")) + recomputed
+            cost_by_run[run_id] = cost_by_run.get(run_id, Decimal("0")) + recomputed
 
     ok_runs = sum(1 for st in run_final_status.values() if st == "ok")
     failed_runs = sum(1 for st in run_final_status.values() if st == "failed")

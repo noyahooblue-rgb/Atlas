@@ -131,6 +131,7 @@ class TestConfigPrecedenceAndSecurity(unittest.TestCase):
                     {
                         "provider": PROVIDER_HUAWEI_MAAS,
                         "base_url": "https://file.example.com/v2",
+                        "allow_custom_host": True,
                         "model": "model-from-file",
                         "thinking": "disabled",
                         "max_completion_tokens": 2048,
@@ -150,6 +151,7 @@ class TestConfigPrecedenceAndSecurity(unittest.TestCase):
             env = {
                 "DEEPSEEK_PROVIDER": PROVIDER_DEEPSEEK,
                 "DEEPSEEK_BASE_URL": "https://env.example.com",
+                "DEEPSEEK_ALLOW_CUSTOM_HOST": "true",
                 "DEEPSEEK_MODEL": "model-from-env",
                 "DEEPSEEK_MAX_COMPLETION_TOKENS": "3000",
             }
