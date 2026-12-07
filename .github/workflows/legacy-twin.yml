@@ -56,7 +56,82 @@ jobs:
         run: |
           export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
           mvn -B -V install -DskipTests
-          mvn -B -pl demo-common test
+          mvn -B -pl demo-common,demo-app test
+
+      - name: N2 Mutation self-check (enforce / twin.config.file / brokers list)
+        working-directory: experiments/legacy-twin
+        run: |
+          export PATH="/tmp/twin-tools/apache-maven-3.2.5/bin:$PATH"
+          python3 - << 'PYEOF'
+          import subprocess, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          def run_mvn(cmd):
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          def failed_names(xml_path):
+              tree = ET.parse(xml_path)
+              return [
+                  tc.attrib["name"]
+                  for tc in tree.getroot().findall("testcase")
+                  if tc.find("failure") is not None or tc.find("error") is not None
+              ]
+
+          app_f = Path("demo-app/src/main/java/com/demo/legacytwin/app/DemoTwinApplication.java")
+          val_f = Path("demo-common/src/main/java/com/demo/legacytwin/common/SafetyConfigValidator.java")
+          orig_app = app_f.read_text(encoding="utf-8")
+          orig_val = val_f.read_text(encoding="utf-8")
+
+          try:
+              # Mutation 1: remove enforce() call in validateSafetyGuards()
+              m1 = orig_app.replace("SafetyConfigValidator.enforce(props);", "// MUTATED: removed enforce", 1)
+              assert m1 != orig_app
+              app_f.write_text(m1, encoding="utf-8")
+              p1 = run_mvn(["mvn", "-B", "-pl", "demo-app", "test", "-Dtest=DemoTwinApplicationGuardTest"])
+              assert p1.returncode != 0, "Mutation 1 unexpectedly passed!"
+              f1 = failed_names("demo-app/target/surefire-reports/TEST-com.demo.legacytwin.app.DemoTwinApplicationGuardTest.xml")
+              print("N2_MUTATION_1_REMOVE_ENFORCE_RED:", f1)
+              assert len(f1) == 3, f1
+          finally:
+              app_f.write_text(orig_app, encoding="utf-8")
+
+          try:
+              # Mutation 2: ignore -Dtwin.config.file in loadDefaultProperties()
+              m2 = orig_app.replace(
+                  'String externalPath = System.getProperty("twin.config.file", "").trim();',
+                  'String externalPath = ""; // MUTATED: ignored twin.config.file',
+                  1,
+              )
+              assert m2 != orig_app
+              app_f.write_text(m2, encoding="utf-8")
+              p2 = run_mvn(["mvn", "-B", "-pl", "demo-app", "test", "-Dtest=DemoTwinApplicationGuardTest"])
+              assert p2.returncode != 0, "Mutation 2 unexpectedly passed!"
+              f2 = failed_names("demo-app/target/surefire-reports/TEST-com.demo.legacytwin.app.DemoTwinApplicationGuardTest.xml")
+              print("N2_MUTATION_2_IGNORE_CONFIG_FILE_RED:", f2)
+              assert "testTwinConfigFileSystemPropertyIsLoadedAndEnforcedOnStart" in f2, f2
+          finally:
+              app_f.write_text(orig_app, encoding="utf-8")
+
+          try:
+              # Mutation 3: check only the first item of comma-separated brokers list
+              m3 = orig_val.replace("for (String part : parts) {", "for (String part : new String[]{parts[0]}) {", 1)
+              assert m3 != orig_val
+              val_f.write_text(m3, encoding="utf-8")
+              run_mvn(["mvn", "-B", "-pl", "demo-common", "install", "-DskipTests"])
+              p3 = run_mvn(["mvn", "-B", "-pl", "demo-app", "test", "-Dtest=DemoTwinApplicationGuardTest"])
+              assert p3.returncode != 0, "Mutation 3 unexpectedly passed!"
+              f3 = failed_names("demo-app/target/surefire-reports/TEST-com.demo.legacytwin.app.DemoTwinApplicationGuardTest.xml")
+              print("N2_MUTATION_3_BROKERS_FIRST_ONLY_RED:", f3)
+              assert "testStartRejectsBrokersListWithAnyNonLoopbackItem" in f3, f3
+          finally:
+              val_f.write_text(orig_val, encoding="utf-8")
+              run_mvn(["mvn", "-B", "-pl", "demo-common,demo-app", "install", "-DskipTests"])
+
+          # Confirm clean green after revert
+          ok = run_mvn(["mvn", "-B", "-pl", "demo-common,demo-app", "test"])
+          assert ok.returncode == 0, ok.stdout + ok.stderr
+          print("N2_ALL_3_MUTATIONS_CAUGHT_AND_REVERTED_GREEN")
+          PYEOF
 
       - name: Verify single-source fail-closed preflight (Java SafetyConfigValidator + Python CLI)
         working-directory: experiments/legacy-twin
@@ -278,14 +353,16 @@ jobs:
           PYTHONUTF8: "1"
         working-directory: experiments/legacy-twin
         run: |
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           $cp = "demo-common\target\classes;demo-protocol\target\classes;demo-clients\target\classes;demo-app\target\classes"
           $ErrorActionPreference = "Continue"
-          & java -cp $cp "-Dfault.crypto.init=true" com.demo.legacytwin.app.DemoTwinApplication --once 2>&1 | Out-File -FilePath diagnostics\win-fault-crypto.log -Encoding utf8
+          & java "-Dfile.encoding=UTF-8" -cp $cp "-Dfault.crypto.init=true" com.demo.legacytwin.app.DemoTwinApplication --once 2>&1 | Out-File -FilePath diagnostics\win-fault-crypto.log -Encoding utf8
           $faultRc = $LASTEXITCODE
           $ErrorActionPreference = "Stop"
           if ($faultRc -eq 0) { throw "Expected fault.crypto.init=true to fail startup on Windows" }
           python scripts\collect_diagnostics.py --collect --log diagnostics\win-fault-crypto.log --out-dir diagnostics-fault --exit-code $faultRc
-          python -c "import json; d=json.load(open('diagnostics-fault/diag-bundle.json', encoding='utf-8')); print('WIN_FAULT_DIAG:', d['status'], d['fault_category'], 'stack_len=', len(d['first_exception_stack'])); assert d['status']=='FAILED' and d['fault_category']=='CRYPTO' and len(d['first_exception_stack'])>0; print('WIN_FAULT_CLASSIFICATION_VERIFIED (CRYPTO)')"
+          python -c "import json; d=json.load(open('diagnostics-fault/diag-bundle.json', encoding='utf-8')); st=d['first_exception_stack']; joined='\n'.join(st); print('WIN_FAULT_DIAG:', d['status'], d['fault_category'], 'stack_len=', len(st)); print('WIN_FAULT_STACK_SAMPLE:', st[:4]); assert d['status']=='FAILED' and d['fault_category']=='CRYPTO' and len(st)>0; assert 'D:\\' not in joined and 'C:\\' not in joined and 'CategoryInfo' not in joined and 'FullyQualifiedErrorId' not in joined and 'java.exe :' not in joined and '???' not in joined, joined; print('WIN_FAULT_CLASSIFICATION_VERIFIED (CRYPTO)')"
 
       - name: Upload Windows sanitized diagnostic bundles
         if: always()

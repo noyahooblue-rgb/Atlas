@@ -32,7 +32,13 @@ IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|
 URL_RE = re.compile(r"(?i)\b(?:https?|ftps?|ssh|jdbc:[a-z0-9_+.-]+)://[^\s\"'<>]+")
 SECRET_RE = re.compile(r"(?i)(password|passwd|pwd|secret|token|apikey|api_key|account|username)\s*[:=]\s*\S+")
 WIN_USER_RE = re.compile(r"(?i)([A-Za-z]:[\\/]Users[\\/])[^\\/\s\"']+")
+UNC_PATH_RE = re.compile(r"\\\\[^\\/\s\"':<>|]+\\[^\\/\s\"':<>|]+(?:[\\/][^\s\"':<>|]+)*")
+WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"':<>|]+")
 UNIX_USER_RE = re.compile(r"(/(?:home|Users)/)[^/\s\"']+")
+PS_WRAPPER_DROP_RE = re.compile(
+    r"^\s*(?:At\s+\S+.*\bchar:\d+|(?:\+\s*)?CategoryInfo\s*:|(?:\+\s*)?FullyQualifiedErrorId\s*:|\+\s+&|\+\s+~+\s*$)"
+)
+PS_JAVA_PREFIX_RE = re.compile(r"^\s*java(?:\.exe)?\s*:\s*")
 
 LOOPBACK_HOSTS = {"loopback", "localhost", "127.0.0.1", "::1", "[::1]"}
 HOST_KEY_SUFFIXES = (
@@ -44,12 +50,21 @@ HOST_KEY_EXACT = {
 }
 
 
+def _replace_with_path_basename(match):
+    raw = match.group(0).rstrip(".,;)]}")
+    suffix = match.group(0)[len(raw):]
+    parts = [seg for seg in re.split(r"[\\/]+", raw) if seg]
+    fname = parts[-1] if parts else "file"
+    return "<PATH>/" + fname + suffix
+
+
 def sanitize_line(text):
     s = text.replace("localhost", "LOOPBACK")
     s = URL_RE.sub("<REDACTED_URL>", s)
     s = IPV4_RE.sub(lambda m: "LOOPBACK" if m.group(0).startswith("127.") else "<REDACTED_IP>", s)
     s = SECRET_RE.sub(r"\1=<REDACTED>", s)
-    s = WIN_USER_RE.sub(r"\1<HOME>", s)
+    s = UNC_PATH_RE.sub(_replace_with_path_basename, s)
+    s = WIN_DRIVE_PATH_RE.sub(_replace_with_path_basename, s)
     s = UNIX_USER_RE.sub(r"\1<HOME>", s)
     return s
 
@@ -215,7 +230,12 @@ def extract_first_exception(log_text):
     fault_category = "NONE"
     stack = []
     capturing = False
-    for line in lines:
+    for raw_line in lines:
+        if PS_WRAPPER_DROP_RE.match(raw_line):
+            continue
+        line = PS_JAVA_PREFIX_RE.sub("", raw_line)
+        if not line.strip():
+            continue
         m = FAULT_CAT_RE.search(line)
         if m and fault_category == "NONE":
             fault_category = m.group(1)
@@ -276,7 +296,7 @@ def collect_bundle(log_path, out_dir, ports_csv, classpath_str, counts_json_path
         fh.write("\n")
 
     summary_lines = [
-        "=== 脱敏诊断包摘要（全部地址已规范为 LOOPBACK） ===",
+        "=== 脱敏诊断包摘要（仅覆盖已知回环/IP/URL/凭据键/绝对路径规则脱敏） ===",
         "启动状态: %s (exit=%d)" % (bundle["status"], exit_code),
         "故障类别: %s" % fault_category,
         "监听端口: %s" % (", ".join(ports) if ports else "无"),

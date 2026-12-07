@@ -9,6 +9,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $RootDir = Split-Path -Parent $PSScriptRoot
 Push-Location $RootDir
 
@@ -83,7 +85,9 @@ try {
             $MvnArgs += "-s"
             $MvnArgs += "settings-offline.xml"
         }
+        $env:MAVEN_OPTS = "-Dfile.encoding=UTF-8"
         $MvnArgs += "test"
+        $MvnArgs += "-Dfile.encoding=UTF-8"
         $MvnArgs += ("-Dtwin.config.file={0}" -f $ConfigFullPath)
         if ($FaultSwitch -ne "") {
             $MvnArgs += ("-D{0}=true" -f $FaultSwitch)

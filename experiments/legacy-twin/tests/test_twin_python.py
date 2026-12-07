@@ -244,6 +244,16 @@ class LegacyTwinPythonTests(unittest.TestCase):
             errs = diag.check_config_guard_python(bad)
             self.assertEqual(len(errs), 8)
 
+            # brokers 逗号列表只要有一项非回环即拒绝
+            mixed = os.path.join(td, "mixed_brokers.properties")
+            with open(mixed, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "twin.channel.mq.brokers=LOOPBACK:19006,remote-broker.invalid:19006\n"
+                    "twin.scheduler.enabled=false\n"
+                    "twin.discovery.register=false\n"
+                )
+            self.assertGreater(len(diag.check_config_guard_python(mixed)), 0)
+
             # "1" / "on" 同样必须拒绝
             for bad_bool in ("1", "on", "yes", "true ", ""):
                 p = os.path.join(td, "bool_%s.properties" % (bad_bool.strip() or "empty"))
@@ -282,6 +292,29 @@ class LegacyTwinPythonTests(unittest.TestCase):
                 fh.write("// BYPASS_SECURITY_PATCH\n@BypassAuth\nclass Hack {}\n")
             hits = bypass.scan_dir(td)
             self.assertGreaterEqual(len(hits), 2)
+
+    def test_sanitize_arbitrary_drive_unc_and_powershell_wrappers(self):
+        sample_log = (
+            "java.exe : Exception in thread \"main\" java.lang.IllegalStateException: [FAULT_CAT:CRYPTO] 加密初始化失败\n"
+            "At D:\\a\\_temp\\f9b8c7d6.ps1:4 char:1\n"
+            "+ & java -cp ...\n"
+            "+ ~~~~~~~~~~~~~~\n"
+            "    + CategoryInfo          : NotSpecified: (Exception...:String) [], RemoteException\n"
+            "    + FullyQualifiedErrorId : NativeCommandError\n"
+            "\tat com.demo.legacytwin.common.StartupFaultSwitches.checkAll(StartupFaultSwitches.java:26)\n"
+            "\tconfig=D:\\corp\\secret\\twin.properties share=\\\\filesrv\\share\\ops\\dump.log\n"
+        )
+        cat, stack = diag.extract_first_exception(sample_log)
+        self.assertEqual(cat, "CRYPTO")
+        joined = "\n".join(stack)
+        self.assertNotIn("D:\\", joined)
+        self.assertNotIn("\\\\filesrv", joined)
+        self.assertNotIn("CategoryInfo", joined)
+        self.assertNotIn("FullyQualifiedErrorId", joined)
+        self.assertNotIn("java.exe :", joined)
+        self.assertIn("<PATH>/twin.properties", joined)
+        self.assertIn("<PATH>/dump.log", joined)
+        self.assertIn("[FAULT_CAT:CRYPTO] 加密初始化失败", joined)
 
     def test_start_twin_sh_dry_run_produces_sanitized_bundle(self):
         with tempfile.TemporaryDirectory() as td:

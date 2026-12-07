@@ -88,6 +88,11 @@ public class DemoRecordTest {
         userinfo.setProperty("twin.channel.http_a.url", "http://localhost@remote.invalid:8080/api");
         assertFalse(SafetyConfigValidator.validate(userinfo).isEmpty());
 
+        // Comma-separated brokers list with even ONE non-loopback item must be rejected
+        Properties mixedBrokers = new Properties();
+        mixedBrokers.setProperty("twin.channel.mq.brokers", "LOOPBACK:19006,remote-mq.invalid:19006");
+        assertFalse(SafetyConfigValidator.validate(mixedBrokers).isEmpty());
+
         // Loopback URLs and host:port are allowed
         Properties valid = new Properties();
         valid.setProperty("twin.channel.http_a.url", "http://localhost:19002/service-a");
