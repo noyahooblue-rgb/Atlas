@@ -1,0 +1,166 @@
+"""Redacted raw JSONL logger and independent audit recalculator."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping
+
+from .config import PricingConfig
+from .ledger import (
+    FileLock,
+    ParsedUsage,
+    calculate_cost_cny,
+    parse_usage,
+)
+from .redactor import SecretRedactor
+
+
+class RawLogger:
+    """Appends redacted request/response records to JSONL with flush + fsync."""
+
+    def __init__(self, rawlog_path: str | Path, redactor: SecretRedactor) -> None:
+        self.rawlog_path = Path(rawlog_path)
+        self.lock_path = Path(f"{self.rawlog_path}.lock")
+        self.redactor = redactor
+
+    def append(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        sanitized = self.redactor.redact_obj(dict(record))
+        self.rawlog_path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with FileLock(self.lock_path):
+            with open(self.rawlog_path, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
+        return sanitized
+
+
+@dataclass(frozen=True)
+class AuditSummary:
+    """Independent statistics recomputed purely from rawlog.jsonl."""
+
+    total_records: int
+    billed_records: int
+    total_cost_cny: Decimal
+    recorded_cost_cny: Decimal
+    cost_diff_cny: Decimal
+    cost_by_experiment: dict[str, Decimal]
+    cost_by_run: dict[str, Decimal]
+    total_hit_tokens: int
+    total_miss_tokens: int
+    total_output_tokens: int
+    total_reasoning_tokens: int
+    ok_runs: int
+    failed_runs: int
+    warnings: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_records": self.total_records,
+            "billed_records": self.billed_records,
+            "total_cost_cny": str(self.total_cost_cny),
+            "recorded_cost_cny": str(self.recorded_cost_cny),
+            "cost_diff_cny": str(self.cost_diff_cny),
+            "cost_by_experiment": {
+                k: str(v) for k, v in self.cost_by_experiment.items()
+            },
+            "cost_by_run": {k: str(v) for k, v in self.cost_by_run.items()},
+            "total_hit_tokens": self.total_hit_tokens,
+            "total_miss_tokens": self.total_miss_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "total_reasoning_tokens": self.total_reasoning_tokens,
+            "ok_runs": self.ok_runs,
+            "failed_runs": self.failed_runs,
+            "warnings": list(self.warnings),
+        }
+
+
+def recalculate_from_rawlog(
+    rawlog_path: str | Path,
+    pricing: PricingConfig,
+) -> AuditSummary:
+    """Independently recompute all billing totals and token stats from rawlog.jsonl."""
+    path = Path(rawlog_path)
+    total_records = 0
+    billed_records = 0
+    total_cost = Decimal("0")
+    recorded_cost = Decimal("0")
+    cost_by_exp: dict[str, Decimal] = {}
+    cost_by_run: dict[str, Decimal] = {}
+    total_hit = 0
+    total_miss = 0
+    total_out = 0
+    total_reasoning = 0
+    run_final_status: dict[tuple[str, str], str] = {}
+    warnings: list[str] = []
+
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                total_records += 1
+                exp_id = str(rec.get("experiment_id", ""))
+                run_id = str(rec.get("run_id", ""))
+                status = str(rec.get("status", ""))
+                if status in ("ok", "failed"):
+                    run_final_status[(exp_id, run_id)] = status
+
+                resp = rec.get("response")
+                raw_usage = resp.get("usage") if isinstance(resp, Mapping) else None
+                has_bill = raw_usage is not None or rec.get("cost_cny") is not None
+                if not has_bill:
+                    continue
+
+                billed_records += 1
+                provider = str(rec["provider"])
+                ts_str = rec.get("timestamp_utc")
+                ts = (
+                    datetime.fromisoformat(ts_str)
+                    if isinstance(ts_str, str)
+                    else datetime.now(timezone.utc)
+                )
+                est_in = int(rec.get("est_input_tokens", 0))
+                parsed: ParsedUsage = parse_usage(
+                    raw_usage, fallback_input_tokens=est_in
+                )
+                recomputed, _peak = calculate_cost_cny(
+                    parsed, pricing, provider, now_utc=ts
+                )
+                total_cost += recomputed
+                if rec.get("cost_cny") is not None:
+                    recorded_cost += Decimal(str(rec["cost_cny"]))
+                cost_by_exp[exp_id] = cost_by_exp.get(exp_id, Decimal("0")) + recomputed
+                cost_by_run[run_id] = cost_by_run.get(run_id, Decimal("0")) + recomputed
+                total_hit += parsed.hit_tokens
+                total_miss += parsed.miss_tokens
+                total_out += parsed.output_tokens
+                total_reasoning += parsed.reasoning_tokens
+                if parsed.warning:
+                    warnings.append(f"{run_id}: {parsed.warning}")
+
+    ok_runs = sum(1 for st in run_final_status.values() if st == "ok")
+    failed_runs = sum(1 for st in run_final_status.values() if st == "failed")
+    return AuditSummary(
+        total_records=total_records,
+        billed_records=billed_records,
+        total_cost_cny=total_cost,
+        recorded_cost_cny=recorded_cost,
+        cost_diff_cny=abs(total_cost - recorded_cost),
+        cost_by_experiment=cost_by_exp,
+        cost_by_run=cost_by_run,
+        total_hit_tokens=total_hit,
+        total_miss_tokens=total_miss,
+        total_output_tokens=total_out,
+        total_reasoning_tokens=total_reasoning,
+        ok_runs=ok_runs,
+        failed_runs=failed_runs,
+        warnings=warnings,
+    )

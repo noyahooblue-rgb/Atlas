@@ -1,0 +1,691 @@
+"""Decimal billing ledger, dual-provider usage parser, dynamic token cap,
+cross-platform file locking, atomic reserve/settle, and crash recovery.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from .config import BudgetConfig, PricingConfig, ProviderPrice
+
+ONE_MILLION = Decimal("1000000")
+UNKNOWN_USAGE_WARNING = "用量字段不认识"
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+class FileLock:
+    """Cross-platform advisory file lock (fcntl on POSIX, msvcrt on Windows)."""
+
+    def __init__(self, lock_path: Path, timeout: float = 30.0) -> None:
+        self.lock_path = lock_path
+        self.timeout = timeout
+        self._fd: int | None = None
+
+    def __enter__(self) -> "FileLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        self._fd = fd
+        if os.name == "nt":
+            # Ensure at least 1 byte exists for msvcrt byte-range locking.
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        self._fd = None
+                        raise TimeoutError(
+                            f"Timed out acquiring lock {self.lock_path}"
+                        )
+                    time.sleep(0.01)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _is_cjk(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x3000 <= code <= 0x303F
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+def _extract_text(obj: Any) -> str:
+    if obj is None:
+        return ""
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, Mapping):
+        parts: list[str] = []
+        for k, v in obj.items():
+            if k == "content" and isinstance(v, str):
+                parts.append(v)
+            elif k in ("content", "arguments", "name", "text"):
+                parts.append(_extract_text(v))
+            elif isinstance(v, (list, dict)):
+                parts.append(_extract_text(v))
+        return "".join(parts)
+    if isinstance(obj, (list, tuple)):
+        return "".join(_extract_text(item) for item in obj)
+    return str(obj)
+
+
+def estimate_input_tokens(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
+    """Conservative input token estimate: CJK 1 char = 1 token, other 3 chars = 1 token."""
+    text = _extract_text(messages)
+    if tools:
+        text += json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+    if not text:
+        return 0
+    cjk_count = sum(1 for ch in text if _is_cjk(ch))
+    other_count = len(text) - cjk_count
+    est_by_class = cjk_count + math.ceil(other_count / 3)
+    est_flat = math.ceil(len(text) / 3)
+    return max(est_by_class, est_flat)
+
+
+def is_peak_utc(dt: datetime) -> bool:
+    """DeepSeek peak hours: UTC Mon-Fri 01:00-04:00 and 06:00-10:00."""
+    utc_dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    if utc_dt.weekday() >= 5:
+        return False
+    hour = utc_dt.hour
+    return (1 <= hour < 4) or (6 <= hour < 10)
+
+
+@dataclass(frozen=True)
+class ParsedUsage:
+    """Normalized usage parsed from either Huawei MaaS or DeepSeek response."""
+
+    hit_tokens: int
+    miss_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    prompt_tokens: int
+    total_tokens: int
+    schema: str  # "huawei_maas" | "deepseek" | "unknown"
+    warning: str | None = None
+
+
+def _nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int) and val >= 0:
+        return val
+    return None
+
+
+def parse_usage(
+    usage: Mapping[str, Any] | None,
+    fallback_input_tokens: int = 0,
+) -> ParsedUsage:
+    """Parse Huawei MaaS or DeepSeek usage dict without double-billing reasoning_tokens."""
+    if not isinstance(usage, Mapping) or not usage:
+        return ParsedUsage(
+            hit_tokens=0,
+            miss_tokens=max(0, fallback_input_tokens),
+            output_tokens=0,
+            reasoning_tokens=0,
+            prompt_tokens=max(0, fallback_input_tokens),
+            total_tokens=max(0, fallback_input_tokens),
+            schema="unknown",
+            warning=UNKNOWN_USAGE_WARNING,
+        )
+
+    comp = _nonneg_int(usage.get("completion_tokens"))
+    reasoning = 0
+    comp_details = usage.get("completion_tokens_details")
+    if isinstance(comp_details, Mapping):
+        r = _nonneg_int(comp_details.get("reasoning_tokens"))
+        if r is not None:
+            reasoning = r
+
+    # 1. DeepSeek explicit cache hit/miss schema
+    ds_hit = _nonneg_int(usage.get("prompt_cache_hit_tokens"))
+    ds_miss = _nonneg_int(usage.get("prompt_cache_miss_tokens"))
+    if ds_hit is not None and ds_miss is not None and comp is not None:
+        prompt_total = _nonneg_int(usage.get("prompt_tokens"))
+        if prompt_total is None:
+            prompt_total = ds_hit + ds_miss
+        total_tok = _nonneg_int(usage.get("total_tokens"))
+        if total_tok is None:
+            total_tok = prompt_total + comp
+        return ParsedUsage(
+            hit_tokens=ds_hit,
+            miss_tokens=ds_miss,
+            output_tokens=comp,
+            reasoning_tokens=reasoning,
+            prompt_tokens=prompt_total,
+            total_tokens=total_tok,
+            schema="deepseek",
+            warning=None,
+        )
+
+    # 2. Huawei ModelArts MaaS / OpenAI standard schema
+    prompt = _nonneg_int(usage.get("prompt_tokens"))
+    if prompt is not None and comp is not None:
+        cached = 0
+        prompt_details = usage.get("prompt_tokens_details")
+        if isinstance(prompt_details, Mapping):
+            c = _nonneg_int(prompt_details.get("cached_tokens"))
+            if c is not None:
+                cached = min(c, prompt)
+        miss = max(0, prompt - cached)
+        total_tok = _nonneg_int(usage.get("total_tokens"))
+        if total_tok is None:
+            total_tok = prompt + comp
+        # Note: completion_tokens ALREADY includes reasoning_tokens on Huawei MaaS.
+        return ParsedUsage(
+            hit_tokens=cached,
+            miss_tokens=miss,
+            output_tokens=comp,
+            reasoning_tokens=reasoning,
+            prompt_tokens=prompt,
+            total_tokens=total_tok,
+            schema="huawei_maas",
+            warning=None,
+        )
+
+    # 3. Unknown / unrecognized usage fields -> conservative fallback at highest rate
+    candidate_in = (
+        _nonneg_int(usage.get("prompt_tokens"))
+        or _nonneg_int(usage.get("input_tokens"))
+        or _nonneg_int(usage.get("total_tokens"))
+        or max(0, fallback_input_tokens)
+    )
+    candidate_out = _nonneg_int(usage.get("completion_tokens")) or _nonneg_int(
+        usage.get("output_tokens")
+    ) or 0
+    return ParsedUsage(
+        hit_tokens=0,
+        miss_tokens=candidate_in,
+        output_tokens=candidate_out,
+        reasoning_tokens=reasoning,
+        prompt_tokens=candidate_in,
+        total_tokens=candidate_in + candidate_out,
+        schema="unknown",
+        warning=UNKNOWN_USAGE_WARNING,
+    )
+
+
+def calculate_cost_cny(
+    parsed: ParsedUsage,
+    pricing: PricingConfig,
+    provider: str,
+    now_utc: datetime | None = None,
+) -> tuple[Decimal, bool]:
+    """Compute exact CNY cost as Decimal. Returns ``(cost_cny, peak_flag)``."""
+    price: ProviderPrice = pricing.get(provider)
+    ts = now_utc or datetime.now(timezone.utc)
+    peak = is_peak_utc(ts)
+
+    if parsed.warning == UNKNOWN_USAGE_WARNING:
+        # Unknown usage fields: bill entire input at highest rate without discount.
+        miss_rate = max(price.miss_input_per_m, price.hit_input_per_m)
+        hit_rate = miss_rate
+        out_rate = price.output_per_m
+    else:
+        multiplier = Decimal("1")
+        if price.peak_enabled and not peak:
+            multiplier = price.off_peak_discount
+        miss_rate = price.miss_input_per_m * multiplier
+        hit_rate = price.hit_input_per_m * multiplier
+        out_rate = price.output_per_m * multiplier
+
+    cost = (
+        Decimal(parsed.miss_tokens) * miss_rate
+        + Decimal(parsed.hit_tokens) * hit_rate
+        + Decimal(parsed.output_tokens) * out_rate
+    ) / ONE_MILLION
+    return cost, peak
+
+
+@dataclass(frozen=True)
+class BudgetReport:
+    """Structured budget status / stop report."""
+
+    experiment_id: str
+    reason: str
+    total_spent_cny: Decimal
+    total_cap_cny: Decimal
+    total_remaining_cny: Decimal
+    experiment_spent_cny: Decimal
+    experiment_cap_cny: Decimal
+    experiment_stop_line_cny: Decimal
+    experiment_remaining_to_stop_cny: Decimal
+    completed_runs: int
+    failed_runs: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "report_type": "预算停止报告",
+            "experiment_id": self.experiment_id,
+            "reason": self.reason,
+            "total_spent_cny": str(self.total_spent_cny),
+            "total_cap_cny": str(self.total_cap_cny),
+            "total_remaining_cny": str(self.total_remaining_cny),
+            "experiment_spent_cny": str(self.experiment_spent_cny),
+            "experiment_cap_cny": str(self.experiment_cap_cny),
+            "experiment_stop_line_cny": str(self.experiment_stop_line_cny),
+            "experiment_remaining_to_stop_cny": str(
+                self.experiment_remaining_to_stop_cny
+            ),
+            "completed_runs": self.completed_runs,
+            "failed_runs": self.failed_runs,
+        }
+
+    def format_text(self) -> str:
+        return (
+            f"=== 预算停止报告 ({self.experiment_id}) ===\n"
+            f"停止原因: {self.reason}\n"
+            f"实验已花: {self.experiment_spent_cny} CNY / 停止线 {self.experiment_stop_line_cny} CNY "
+            f"(实验上限 {self.experiment_cap_cny} CNY, 距停止线剩余 {self.experiment_remaining_to_stop_cny} CNY)\n"
+            f"总计已花: {self.total_spent_cny} CNY / 总上限 {self.total_cap_cny} CNY "
+            f"(总剩余 {self.total_remaining_cny} CNY)\n"
+            f"已完成轮次: {self.completed_runs} (失败轮次: {self.failed_runs})"
+        )
+
+
+class BudgetStoppedError(RuntimeError):
+    """Raised when a request is blocked by budget circuit-breaker rules."""
+
+    def __init__(self, report: BudgetReport) -> None:
+        self.report = report
+        super().__init__(report.format_text())
+
+
+@dataclass(frozen=True)
+class Reservation:
+    """Pre-reserved worst-case budget slice for an in-flight request."""
+
+    reservation_id: str
+    experiment_id: str
+    run_id: str
+    provider: str
+    est_input_tokens: int
+    requested_max_completion_tokens: int
+    effective_max_completion_tokens: int
+    reserved_cost_cny: Decimal
+    was_shrunk: bool
+
+
+@dataclass(frozen=True)
+class LedgerSnapshot:
+    """Aggregated state reconstructed from ledger.jsonl."""
+
+    total_spent_cny: Decimal
+    experiment_spent_cny: dict[str, Decimal]
+    run_spent_cny: dict[str, Decimal]
+    completed_runs_by_exp: dict[str, int]
+    failed_runs_by_exp: dict[str, int]
+    open_reservations: dict[str, dict[str, Any]]
+
+
+def _append_jsonl_fsync(path: Path, record: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+class BudgetLedger:
+    """Durable, multi-process safe budget ledger with atomic reserve/settle."""
+
+    def __init__(
+        self,
+        ledger_path: str | Path,
+        budget: BudgetConfig,
+        pricing: PricingConfig,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.ledger_path = Path(ledger_path)
+        self.lock_path = Path(f"{self.ledger_path}.lock")
+        self.budget = budget
+        self.pricing = pricing
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def _now(self) -> datetime:
+        return self._clock()
+
+    def _read_snapshot_unlocked(self) -> LedgerSnapshot:
+        reserves: dict[str, dict[str, Any]] = {}
+        settled: dict[str, dict[str, Any]] = {}
+        run_status: dict[tuple[str, str], str] = {}
+
+        if self.ledger_path.exists():
+            with open(self.ledger_path, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        # Ignore trailing truncated line from hard crash
+                        continue
+                    etype = rec.get("entry_type")
+                    if etype == "reserve":
+                        reserves[rec["reservation_id"]] = rec
+                    elif etype in ("settle", "release"):
+                        settled[rec["reservation_id"]] = rec
+                    elif etype == "run_outcome":
+                        key = (str(rec["experiment_id"]), str(rec["run_id"]))
+                        run_status[key] = str(rec["status"])
+
+        total_spent = Decimal("0")
+        exp_spent: dict[str, Decimal] = {}
+        run_spent: dict[str, Decimal] = {}
+        open_res: dict[str, dict[str, Any]] = {}
+
+        for res_id, res in reserves.items():
+            exp_id = str(res["experiment_id"])
+            run_id = str(res["run_id"])
+            if res_id in settled:
+                cost = Decimal(str(settled[res_id].get("actual_cost_cny", "0")))
+            else:
+                # In-flight or crashed before settle -> keep conservative reserved cost!
+                cost = Decimal(str(res["reserved_cost_cny"]))
+                open_res[res_id] = res
+            total_spent += cost
+            exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
+            run_spent[run_id] = run_spent.get(run_id, Decimal("0")) + cost
+
+        # Also account for any direct settle entries without a prior reserve (defensive)
+        for res_id, srec in settled.items():
+            if res_id not in reserves:
+                exp_id = str(srec["experiment_id"])
+                run_id = str(srec["run_id"])
+                cost = Decimal(str(srec.get("actual_cost_cny", "0")))
+                total_spent += cost
+                exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
+                run_spent[run_id] = run_spent.get(run_id, Decimal("0")) + cost
+
+        completed_by_exp: dict[str, int] = {}
+        failed_by_exp: dict[str, int] = {}
+        for (exp_id, _run_id), st in run_status.items():
+            if st == "ok":
+                completed_by_exp[exp_id] = completed_by_exp.get(exp_id, 0) + 1
+            elif st == "failed":
+                failed_by_exp[exp_id] = failed_by_exp.get(exp_id, 0) + 1
+
+        return LedgerSnapshot(
+            total_spent_cny=total_spent,
+            experiment_spent_cny=exp_spent,
+            run_spent_cny=run_spent,
+            completed_runs_by_exp=completed_by_exp,
+            failed_runs_by_exp=failed_by_exp,
+            open_reservations=open_res,
+        )
+
+    def snapshot(self) -> LedgerSnapshot:
+        with FileLock(self.lock_path):
+            return self._read_snapshot_unlocked()
+
+    def build_report(
+        self, experiment_id: str, reason: str, snap: LedgerSnapshot | None = None
+    ) -> BudgetReport:
+        st = snap if snap is not None else self.snapshot()
+        exp_cap = self.budget.experiment_cap(experiment_id)
+        exp_stop = self.budget.experiment_stop_line(experiment_id)
+        exp_spent = st.experiment_spent_cny.get(experiment_id, Decimal("0"))
+        return BudgetReport(
+            experiment_id=experiment_id,
+            reason=reason,
+            total_spent_cny=st.total_spent_cny,
+            total_cap_cny=self.budget.total_cap_cny,
+            total_remaining_cny=max(
+                Decimal("0"), self.budget.total_cap_cny - st.total_spent_cny
+            ),
+            experiment_spent_cny=exp_spent,
+            experiment_cap_cny=exp_cap,
+            experiment_stop_line_cny=exp_stop,
+            experiment_remaining_to_stop_cny=max(Decimal("0"), exp_stop - exp_spent),
+            completed_runs=st.completed_runs_by_exp.get(experiment_id, 0),
+            failed_runs=st.failed_runs_by_exp.get(experiment_id, 0),
+        )
+
+    def reconcile_from_rawlog(self, rawlog_path: str | Path) -> int:
+        """On startup, settle any open reservation whose response exists in rawlog."""
+        rpath = Path(rawlog_path)
+        if not rpath.exists():
+            return 0
+
+        with FileLock(self.lock_path):
+            snap = self._read_snapshot_unlocked()
+            if not snap.open_reservations:
+                return 0
+
+            raw_by_res: dict[str, dict[str, Any]] = {}
+            with open(rpath, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    rid = rec.get("reservation_id")
+                    if rid in snap.open_reservations:
+                        raw_by_res[rid] = rec
+
+            reconciled = 0
+            for rid, res in snap.open_reservations.items():
+                raw_rec = raw_by_res.get(rid)
+                if not raw_rec:
+                    continue
+                if raw_rec.get("cost_cny") is not None:
+                    actual_cost = Decimal(str(raw_rec["cost_cny"]))
+                    entry = {
+                        "entry_type": "settle",
+                        "timestamp_utc": self._now().isoformat(),
+                        "reservation_id": rid,
+                        "experiment_id": res["experiment_id"],
+                        "run_id": res["run_id"],
+                        "provider": res["provider"],
+                        "actual_cost_cny": str(actual_cost),
+                        "reconciled_from_rawlog": True,
+                    }
+                    _append_jsonl_fsync(self.ledger_path, entry)
+                    reconciled += 1
+            return reconciled
+
+    def reserve_for_request(
+        self,
+        experiment_id: str,
+        run_id: str,
+        provider: str,
+        messages: Sequence[Mapping[str, Any]],
+        requested_max_completion_tokens: int,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+    ) -> Reservation:
+        """Atomically check 3-tier budget caps, dynamically shrink max_completion_tokens,
+        and persist a worst-case reservation with flush + fsync.
+        """
+        price = self.pricing.get(provider)
+        est_input = estimate_input_tokens(messages, tools=tools)
+        # Worst-case reservation always uses peak (undiscounted) rates.
+        worst_miss = max(price.miss_input_per_m, price.hit_input_per_m)
+        worst_output = price.output_per_m
+        input_worst_cost = (Decimal(est_input) * worst_miss) / ONE_MILLION
+
+        with FileLock(self.lock_path):
+            snap = self._read_snapshot_unlocked()
+            exp_stop = self.budget.experiment_stop_line(experiment_id)
+            exp_spent = snap.experiment_spent_cny.get(experiment_id, Decimal("0"))
+            run_spent = snap.run_spent_cny.get(run_id, Decimal("0"))
+
+            if snap.total_spent_cny >= self.budget.total_cap_cny:
+                raise BudgetStoppedError(
+                    self.build_report(experiment_id, "预算停止：已达总预算上限", snap)
+                )
+            if exp_spent >= exp_stop:
+                raise BudgetStoppedError(
+                    self.build_report(
+                        experiment_id,
+                        f"预算停止：实验已达 {int(self.budget.stop_ratio * 100)}% 熔断线",
+                        snap,
+                    )
+                )
+            if run_spent >= self.budget.single_run_cap_cny:
+                raise BudgetStoppedError(
+                    self.build_report(experiment_id, "预算停止：已达单次运行预算上限", snap)
+                )
+
+            rem_run = self.budget.single_run_cap_cny - run_spent
+            rem_exp = exp_stop - exp_spent
+            rem_total = self.budget.total_cap_cny - snap.total_spent_cny
+            allowed_cost = min(rem_run, rem_exp, rem_total)
+
+            rem_for_output = allowed_cost - input_worst_cost
+            if rem_for_output <= Decimal("0"):
+                raise BudgetStoppedError(
+                    self.build_report(
+                        experiment_id,
+                        "预算停止：剩余预算不足以覆盖预估输入费用",
+                        snap,
+                    )
+                )
+
+            max_affordable = int((rem_for_output * ONE_MILLION) // worst_output)
+            effective_max = min(requested_max_completion_tokens, max_affordable)
+            if effective_max < self.budget.min_completion_tokens:
+                raise BudgetStoppedError(
+                    self.build_report(
+                        experiment_id,
+                        f"预算停止：动态下调后 max_completion_tokens={effective_max} "
+                        f"小于最小阈值 {self.budget.min_completion_tokens}",
+                        snap,
+                    )
+                )
+
+            reserved_cost = (
+                input_worst_cost
+                + (Decimal(effective_max) * worst_output) / ONE_MILLION
+            )
+            res_id = uuid.uuid4().hex
+            record = {
+                "entry_type": "reserve",
+                "timestamp_utc": self._now().isoformat(),
+                "reservation_id": res_id,
+                "experiment_id": experiment_id,
+                "run_id": run_id,
+                "provider": provider,
+                "est_input_tokens": est_input,
+                "requested_max_completion_tokens": requested_max_completion_tokens,
+                "effective_max_completion_tokens": effective_max,
+                "reserved_cost_cny": str(reserved_cost),
+            }
+            _append_jsonl_fsync(self.ledger_path, record)
+
+            return Reservation(
+                reservation_id=res_id,
+                experiment_id=experiment_id,
+                run_id=run_id,
+                provider=provider,
+                est_input_tokens=est_input,
+                requested_max_completion_tokens=requested_max_completion_tokens,
+                effective_max_completion_tokens=effective_max,
+                reserved_cost_cny=reserved_cost,
+                was_shrunk=effective_max < requested_max_completion_tokens,
+            )
+
+    def settle_reservation(
+        self,
+        reservation: Reservation,
+        parsed_usage: ParsedUsage,
+        now_utc: datetime | None = None,
+    ) -> tuple[Decimal, bool]:
+        """Settle a reservation with exact actual cost and persist with flush + fsync."""
+        ts = now_utc or self._now()
+        actual_cost, peak = calculate_cost_cny(
+            parsed_usage, self.pricing, reservation.provider, now_utc=ts
+        )
+        record = {
+            "entry_type": "settle",
+            "timestamp_utc": ts.isoformat(),
+            "reservation_id": reservation.reservation_id,
+            "experiment_id": reservation.experiment_id,
+            "run_id": reservation.run_id,
+            "provider": reservation.provider,
+            "hit_tokens": parsed_usage.hit_tokens,
+            "miss_tokens": parsed_usage.miss_tokens,
+            "output_tokens": parsed_usage.output_tokens,
+            "reasoning_tokens": parsed_usage.reasoning_tokens,
+            "usage_schema": parsed_usage.schema,
+            "warning": parsed_usage.warning,
+            "is_peak_utc": peak,
+            "actual_cost_cny": str(actual_cost),
+        }
+        with FileLock(self.lock_path):
+            _append_jsonl_fsync(self.ledger_path, record)
+        return actual_cost, peak
+
+    def release_reservation(self, reservation: Reservation, reason: str) -> None:
+        """Release a reservation when a request failed with zero billable usage."""
+        record = {
+            "entry_type": "release",
+            "timestamp_utc": self._now().isoformat(),
+            "reservation_id": reservation.reservation_id,
+            "experiment_id": reservation.experiment_id,
+            "run_id": reservation.run_id,
+            "provider": reservation.provider,
+            "actual_cost_cny": "0",
+            "reason": reason,
+        }
+        with FileLock(self.lock_path):
+            _append_jsonl_fsync(self.ledger_path, record)
+
+    def record_run_outcome(
+        self, experiment_id: str, run_id: str, status: str
+    ) -> None:
+        """Record final run status ('ok' or 'failed') for stop-report accounting."""
+        record = {
+            "entry_type": "run_outcome",
+            "timestamp_utc": self._now().isoformat(),
+            "experiment_id": experiment_id,
+            "run_id": run_id,
+            "status": status,
+        }
+        with FileLock(self.lock_path):
+            _append_jsonl_fsync(self.ledger_path, record)

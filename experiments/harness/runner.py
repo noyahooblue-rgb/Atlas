@@ -1,0 +1,357 @@
+"""Experiment runner combining client, retry, ledger circuit-breaker, and raw logging."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any, Callable, Mapping, Sequence
+
+from .config import HarnessConfig
+from .dsclient import BalanceCheckResult, DSClient, DSHTTPError, DSTransportError
+from .ledger import (
+    BudgetLedger,
+    BudgetReport,
+    BudgetStoppedError,
+    ParsedUsage,
+    parse_usage,
+)
+from .rawlog import RawLogger
+from .redactor import MaskedSecret, SecretRedactor
+from .retry import RetryPolicy
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Outcome of a single experiment run."""
+
+    experiment_id: str
+    run_id: str
+    status: str  # "ok" | "failed" | "budget_stopped"
+    attempts: int
+    total_cost_cny: Decimal
+    effective_max_completion_tokens: int | None = None
+    was_shrunk: bool = False
+    response: dict[str, Any] | None = None
+    usage: ParsedUsage | None = None
+    error: str | None = None
+    budget_report: BudgetReport | None = None
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    """Outcome of a batch of runs for an experiment."""
+
+    experiment_id: str
+    results: list[RunResult]
+    stopped_by_budget: bool
+    budget_report: BudgetReport | None
+    balance_check: BalanceCheckResult | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+class ExperimentRunner:
+    """Orchestrates pre-batch checks, guarded requests, retries, and raw logs."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        api_key: MaskedSecret,
+        clock: Callable[[], datetime] | None = None,
+        retry_policy: RetryPolicy | None = None,
+        extra_secrets: Sequence[str | MaskedSecret] = (),
+    ) -> None:
+        self.config = config
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.redactor = SecretRedactor([api_key, *extra_secrets])
+        self.client = DSClient(config=config, api_key=api_key, redactor=self.redactor)
+        self.ledger = BudgetLedger(
+            ledger_path=config.ledger_path,
+            budget=config.budget,
+            pricing=config.pricing,
+            clock=self._clock,
+        )
+        self.rawlog = RawLogger(rawlog_path=config.rawlog_path, redactor=self.redactor)
+        self.retry_policy = retry_policy or RetryPolicy(
+            max_consecutive_failures=config.max_retries,
+            base_delay_seconds=config.retry_base_delay,
+        )
+        # Reconcile any crashed-after-rawlog reservations on startup.
+        self.reconciled_on_startup = self.ledger.reconcile_from_rawlog(
+            config.rawlog_path
+        )
+
+    def pre_batch_check(self, experiment_id: str) -> tuple[BalanceCheckResult, BudgetReport]:
+        """Verify ledger remaining budget and provider balance before starting a batch."""
+        report = self.ledger.build_report(experiment_id, reason="批前预算检查")
+        balance = self.client.get_balance()
+        if balance.supported:
+            if not balance.is_available or balance.balance_cny is None:
+                stop_report = self.ledger.build_report(
+                    experiment_id,
+                    reason="预算停止：DeepSeek 账户不可用或余额读取失败",
+                )
+                raise BudgetStoppedError(stop_report)
+            if balance.balance_cny < report.experiment_remaining_to_stop_cny:
+                stop_report = self.ledger.build_report(
+                    experiment_id,
+                    reason=(
+                        f"预算停止：DeepSeek 余额 {balance.balance_cny} CNY "
+                        f"低于实验剩余可用预算 {report.experiment_remaining_to_stop_cny} CNY"
+                    ),
+                )
+                raise BudgetStoppedError(stop_report)
+        return balance, report
+
+    def run_single(
+        self,
+        experiment_id: str,
+        run_id: str,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        tool_choice: Any = None,
+        max_completion_tokens: int | None = None,
+        stream: bool = False,
+    ) -> RunResult:
+        """Execute a single run with dynamic budget cap, retries, and raw logging."""
+        req_max = (
+            self.config.max_completion_tokens
+            if max_completion_tokens is None
+            else max_completion_tokens
+        )
+        consecutive_failures = 0
+        total_run_cost = Decimal("0")
+        last_error: str | None = None
+        last_eff_max: int | None = None
+        last_shrunk = False
+
+        while True:
+            attempt = consecutive_failures + 1
+            try:
+                reservation = self.ledger.reserve_for_request(
+                    experiment_id=experiment_id,
+                    run_id=run_id,
+                    provider=self.config.provider,
+                    messages=messages,
+                    requested_max_completion_tokens=req_max,
+                    tools=tools,
+                )
+            except BudgetStoppedError as exc:
+                self.rawlog.append(
+                    {
+                        "timestamp_utc": self._clock().isoformat(),
+                        "experiment_id": experiment_id,
+                        "run_id": run_id,
+                        "attempt": attempt,
+                        "status": "budget_stopped",
+                        "provider": self.config.provider,
+                        "base_url": self.config.base_url,
+                        "request_model": self.config.model,
+                        "error": exc.report.reason,
+                        "budget_report": exc.report.to_dict(),
+                    }
+                )
+                raise
+
+            last_eff_max = reservation.effective_max_completion_tokens
+            last_shrunk = reservation.was_shrunk
+            attempt_ts = self._clock()
+
+            try:
+                req_payload, resp_json = self.client.chat_completions(
+                    messages=messages,
+                    max_completion_tokens=reservation.effective_max_completion_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    stream=stream,
+                )
+            except (DSHTTPError, DSTransportError) as exc:
+                consecutive_failures += 1
+                last_error = self.redactor.redact_exception(exc)
+                attempt_cost: Decimal | None = None
+                parsed_err_usage: ParsedUsage | None = None
+                peak_flag: bool | None = None
+
+                if isinstance(exc, DSHTTPError) and exc.usage is not None:
+                    parsed_err_usage = parse_usage(
+                        exc.usage, fallback_input_tokens=reservation.est_input_tokens
+                    )
+                    attempt_cost, peak_flag = self.ledger.settle_reservation(
+                        reservation, parsed_err_usage, now_utc=attempt_ts
+                    )
+                    total_run_cost += attempt_cost
+                else:
+                    self.ledger.release_reservation(
+                        reservation, reason=f"attempt_{attempt}_error"
+                    )
+
+                will_retry = (
+                    self.retry_policy.is_retryable(exc)
+                    and consecutive_failures < self.retry_policy.max_consecutive_failures
+                )
+                status = "retry_error" if will_retry else "failed"
+                self.rawlog.append(
+                    {
+                        "timestamp_utc": attempt_ts.isoformat(),
+                        "experiment_id": experiment_id,
+                        "run_id": run_id,
+                        "reservation_id": reservation.reservation_id,
+                        "attempt": attempt,
+                        "status": status,
+                        "provider": self.config.provider,
+                        "base_url": self.config.base_url,
+                        "request_model": self.config.model,
+                        "est_input_tokens": reservation.est_input_tokens,
+                        "effective_max_completion_tokens": reservation.effective_max_completion_tokens,
+                        "http_status": exc.status_code if isinstance(exc, DSHTTPError) else None,
+                        "error": last_error,
+                        "response": (
+                            {"usage": exc.usage, "body": exc.redacted_body}
+                            if isinstance(exc, DSHTTPError) and exc.usage is not None
+                            else None
+                        ),
+                        "usage": (
+                            {
+                                "hit_tokens": parsed_err_usage.hit_tokens,
+                                "miss_tokens": parsed_err_usage.miss_tokens,
+                                "output_tokens": parsed_err_usage.output_tokens,
+                                "reasoning_tokens": parsed_err_usage.reasoning_tokens,
+                                "schema": parsed_err_usage.schema,
+                                "warning": parsed_err_usage.warning,
+                            }
+                            if parsed_err_usage is not None
+                            else None
+                        ),
+                        "cost_cny": str(attempt_cost) if attempt_cost is not None else None,
+                        "is_peak_utc": peak_flag,
+                    }
+                )
+                if will_retry:
+                    self.retry_policy.wait(consecutive_failures)
+                    continue
+
+                self.ledger.record_run_outcome(experiment_id, run_id, "failed")
+                return RunResult(
+                    experiment_id=experiment_id,
+                    run_id=run_id,
+                    status="failed",
+                    attempts=attempt,
+                    total_cost_cny=total_run_cost,
+                    effective_max_completion_tokens=last_eff_max,
+                    was_shrunk=last_shrunk,
+                    error=last_error,
+                )
+
+            # Successful HTTP 200 response
+            parsed = parse_usage(
+                resp_json.get("usage"),
+                fallback_input_tokens=reservation.est_input_tokens,
+            )
+            actual_cost, peak_flag = self.ledger.settle_reservation(
+                reservation, parsed, now_utc=attempt_ts
+            )
+            total_run_cost += actual_cost
+
+            self.rawlog.append(
+                {
+                    "timestamp_utc": attempt_ts.isoformat(),
+                    "experiment_id": experiment_id,
+                    "run_id": run_id,
+                    "reservation_id": reservation.reservation_id,
+                    "attempt": attempt,
+                    "status": "ok",
+                    "provider": self.config.provider,
+                    "base_url": self.config.base_url,
+                    "request_model": self.config.model,
+                    "response_model": resp_json.get("model"),
+                    "system_fingerprint": resp_json.get("system_fingerprint"),
+                    "est_input_tokens": reservation.est_input_tokens,
+                    "effective_max_completion_tokens": reservation.effective_max_completion_tokens,
+                    "request": req_payload,
+                    "response": resp_json,
+                    "usage": {
+                        "hit_tokens": parsed.hit_tokens,
+                        "miss_tokens": parsed.miss_tokens,
+                        "output_tokens": parsed.output_tokens,
+                        "reasoning_tokens": parsed.reasoning_tokens,
+                        "schema": parsed.schema,
+                        "warning": parsed.warning,
+                    },
+                    "cost_cny": str(actual_cost),
+                    "is_peak_utc": peak_flag,
+                }
+            )
+            self.ledger.record_run_outcome(experiment_id, run_id, "ok")
+            return RunResult(
+                experiment_id=experiment_id,
+                run_id=run_id,
+                status="ok",
+                attempts=attempt,
+                total_cost_cny=total_run_cost,
+                effective_max_completion_tokens=last_eff_max,
+                was_shrunk=last_shrunk,
+                response=resp_json,
+                usage=parsed,
+            )
+
+    def run_batch(
+        self,
+        experiment_id: str,
+        tasks: Sequence[Mapping[str, Any]],
+        check_balance: bool = True,
+    ) -> BatchResult:
+        """Execute a batch of tasks, stopping cleanly on budget circuit-breaker."""
+        balance_check: BalanceCheckResult | None = None
+        if check_balance:
+            try:
+                balance_check, _ = self.pre_batch_check(experiment_id)
+            except BudgetStoppedError as exc:
+                return BatchResult(
+                    experiment_id=experiment_id,
+                    results=[],
+                    stopped_by_budget=True,
+                    budget_report=exc.report,
+                    balance_check=None,
+                )
+
+        results: list[RunResult] = []
+        warnings: list[str] = []
+        for idx, task in enumerate(tasks):
+            run_id = str(task.get("run_id") or f"{experiment_id}-run-{idx + 1:04d}")
+            messages = task["messages"]
+            tools = task.get("tools")
+            tool_choice = task.get("tool_choice")
+            max_tokens = task.get("max_completion_tokens")
+            stream = bool(task.get("stream", False))
+            try:
+                res = self.run_single(
+                    experiment_id=experiment_id,
+                    run_id=run_id,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    max_completion_tokens=max_tokens,
+                    stream=stream,
+                )
+                results.append(res)
+                if res.usage and res.usage.warning:
+                    warnings.append(f"{run_id}: {res.usage.warning}")
+            except BudgetStoppedError as exc:
+                return BatchResult(
+                    experiment_id=experiment_id,
+                    results=results,
+                    stopped_by_budget=True,
+                    budget_report=exc.report,
+                    balance_check=balance_check,
+                    warnings=warnings,
+                )
+
+        final_report = self.ledger.build_report(experiment_id, reason="批次完成")
+        return BatchResult(
+            experiment_id=experiment_id,
+            results=results,
+            stopped_by_budget=False,
+            budget_report=final_report,
+            balance_check=balance_check,
+            warnings=warnings,
+        )

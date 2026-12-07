@@ -1,0 +1,23 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "max_completion_tokens": 4096,
+  "allow_insecure_local": false,
+  "timeout_seconds": 60,
+  "ledger_path": "harness_data/ledger.jsonl",
+  "rawlog_path": "harness_data/rawlog.jsonl",
+  "budget": {
+    "total_cap_cny": "1070",
+    "single_run_cap_cny": "7",
+    "stop_ratio": "0.80",
+    "min_completion_tokens": 1024,
+    "experiment_caps_cny": {
+      "EXP-0": "35",
+      "EXP-2": "180",
+      "EXP-6": "105",
+      "EXP-3": "355",
+      "EXP-5": "395"
+    }
+  }
+}

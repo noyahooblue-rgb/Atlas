@@ -1,0 +1,330 @@
+"""Configuration loader with 4-level precedence, URL safety, pricing, and budgets."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.parse
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping
+
+from .redactor import MaskedSecret
+
+PROVIDER_HUAWEI_MAAS = "huawei_maas"
+PROVIDER_DEEPSEEK = "deepseek"
+VALID_PROVIDERS = (PROVIDER_HUAWEI_MAAS, PROVIDER_DEEPSEEK)
+VALID_THINKING = ("enabled", "disabled")
+
+PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
+    PROVIDER_HUAWEI_MAAS: {
+        "base_url": "https://api.modelarts-maas.com/v2",
+        "model": "deepseek-v4.1-flash-1017",
+        "thinking": "enabled",
+        "max_completion_tokens": 4096,
+    },
+    PROVIDER_DEEPSEEK: {
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-flash",
+        "thinking": None,
+        "max_completion_tokens": 4096,
+    },
+}
+
+DEFAULT_EXPERIMENT_CAPS_CNY: dict[str, Decimal] = {
+    "EXP-0": Decimal("35"),
+    "EXP-2": Decimal("180"),
+    "EXP-6": Decimal("105"),
+    "EXP-3": Decimal("355"),
+    "EXP-5": Decimal("395"),
+}
+
+
+class ConfigError(ValueError):
+    """Raised when configuration is invalid or violates security policy."""
+
+
+@dataclass(frozen=True)
+class ProviderPrice:
+    """Per-million-token prices in CNY."""
+
+    miss_input_per_m: Decimal
+    hit_input_per_m: Decimal
+    output_per_m: Decimal
+    peak_enabled: bool = False
+    off_peak_discount: Decimal = Decimal("1")
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ProviderPrice":
+        return cls(
+            miss_input_per_m=Decimal(str(data["miss_input_per_m"])),
+            hit_input_per_m=Decimal(str(data["hit_input_per_m"])),
+            output_per_m=Decimal(str(data["output_per_m"])),
+            peak_enabled=bool(data.get("peak_enabled", False)),
+            off_peak_discount=Decimal(str(data.get("off_peak_discount", "1"))),
+        )
+
+
+@dataclass(frozen=True)
+class PricingConfig:
+    """Externalized pricing table for supported providers."""
+
+    providers: dict[str, ProviderPrice]
+
+    @classmethod
+    def default(cls) -> "PricingConfig":
+        return cls(
+            providers={
+                PROVIDER_HUAWEI_MAAS: ProviderPrice(
+                    miss_input_per_m=Decimal("2.00"),
+                    hit_input_per_m=Decimal("0.04"),
+                    output_per_m=Decimal("8.00"),
+                    peak_enabled=False,
+                    off_peak_discount=Decimal("1"),
+                ),
+                PROVIDER_DEEPSEEK: ProviderPrice(
+                    miss_input_per_m=Decimal("2.00"),
+                    hit_input_per_m=Decimal("0.20"),
+                    output_per_m=Decimal("8.00"),
+                    peak_enabled=True,
+                    off_peak_discount=Decimal("0.5"),
+                ),
+            }
+        )
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "PricingConfig":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not raw:
+            raise ConfigError("Pricing file must be a non-empty JSON object")
+        providers_raw = raw.get("providers", raw)
+        providers = {
+            k: ProviderPrice.from_dict(v) for k, v in providers_raw.items()
+        }
+        return cls(providers=providers)
+
+    def get(self, provider: str) -> ProviderPrice:
+        if provider not in self.providers:
+            raise ConfigError(f"Unknown provider in pricing config: {provider}")
+        return self.providers[provider]
+
+
+@dataclass(frozen=True)
+class BudgetConfig:
+    """Multi-tier budget circuit-breaker configuration (all amounts in CNY)."""
+
+    total_cap_cny: Decimal = Decimal("1070")
+    single_run_cap_cny: Decimal = Decimal("7")
+    stop_ratio: Decimal = Decimal("0.80")
+    min_completion_tokens: int = 1024
+    experiment_caps_cny: dict[str, Decimal] = field(
+        default_factory=lambda: dict(DEFAULT_EXPERIMENT_CAPS_CNY)
+    )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "BudgetConfig":
+        caps_raw = data.get("experiment_caps_cny", DEFAULT_EXPERIMENT_CAPS_CNY)
+        caps = {str(k): Decimal(str(v)) for k, v in caps_raw.items()}
+        return cls(
+            total_cap_cny=Decimal(str(data.get("total_cap_cny", "1070"))),
+            single_run_cap_cny=Decimal(str(data.get("single_run_cap_cny", "7"))),
+            stop_ratio=Decimal(str(data.get("stop_ratio", "0.80"))),
+            min_completion_tokens=int(data.get("min_completion_tokens", 1024)),
+            experiment_caps_cny=caps,
+        )
+
+    def experiment_cap(self, experiment_id: str) -> Decimal:
+        if experiment_id not in self.experiment_caps_cny:
+            raise ConfigError(
+                f"Experiment {experiment_id!r} not configured in budget.experiment_caps_cny"
+            )
+        return self.experiment_caps_cny[experiment_id]
+
+    def experiment_stop_line(self, experiment_id: str) -> Decimal:
+        return self.experiment_cap(experiment_id) * self.stop_ratio
+
+
+@dataclass(frozen=True)
+class HarnessConfig:
+    """Resolved runtime configuration for the experiment harness."""
+
+    provider: str
+    base_url: str
+    model: str
+    thinking: str | None
+    max_completion_tokens: int
+    allow_insecure_local: bool
+    timeout_seconds: float
+    ledger_path: Path
+    rawlog_path: Path
+    pricing: PricingConfig
+    budget: BudgetConfig
+    max_retries: int = 3
+    retry_base_delay: float = 1.0
+
+
+def validate_base_url(base_url: str, allow_insecure_local: bool = False) -> str:
+    """Validate base_url: HTTPS only by default; http://localhost/127.0.0.1 only on opt-in."""
+    if not base_url or not isinstance(base_url, str):
+        raise ConfigError("base_url must be a non-empty string")
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+
+    if scheme == "https":
+        if not host:
+            raise ConfigError(f"Invalid https base_url (missing host): {base_url}")
+        return cleaned
+
+    if scheme == "http":
+        if host in ("127.0.0.1", "localhost", "::1"):
+            if allow_insecure_local:
+                return cleaned
+            raise ConfigError(
+                "Plain HTTP to localhost/127.0.0.1 is blocked by default; "
+                "pass --allow-insecure-local or set allow_insecure_local=true to opt in."
+            )
+        raise ConfigError(
+            f"Insecure HTTP is forbidden for non-local host {host!r}; use https://."
+        )
+
+    raise ConfigError(f"Unsupported URL scheme {scheme!r}; use https://.")
+
+
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def load_api_key(env: Mapping[str, str] | None = None) -> MaskedSecret:
+    """Read API key strictly from DEEPSEEK_API_KEY environment variable."""
+    source = os.environ if env is None else env
+    key = source.get("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        raise ConfigError(
+            "DEEPSEEK_API_KEY environment variable is required and was not set."
+        )
+    return MaskedSecret(key)
+
+
+def load_config(
+    cli_args: Mapping[str, Any] | None = None,
+    config_file: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> HarnessConfig:
+    """Resolve configuration with strict 4-level precedence:
+
+    1. CLI arguments (``cli_args``)
+    2. Config file (``config_file``)
+    3. Environment variables (``DEEPSEEK_*``)
+    4. Built-in provider defaults
+    """
+    cli = dict(cli_args or {})
+    source_env = os.environ if env is None else env
+    file_cfg: dict[str, Any] = {}
+
+    if config_file is not None:
+        cfg_path = Path(config_file)
+        file_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(file_cfg, dict):
+            raise ConfigError("Config file root must be a JSON object")
+        for forbidden_key in ("api_key", "DEEPSEEK_API_KEY", "secret", "token"):
+            if forbidden_key in file_cfg:
+                raise ConfigError(
+                    f"Secrets must never be stored in config files (found {forbidden_key!r}); "
+                    "use DEEPSEEK_API_KEY environment variable instead."
+                )
+
+    def _pick(key: str, env_key: str | None, default: Any) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        if key in file_cfg and file_cfg[key] is not None:
+            return file_cfg[key]
+        if env_key and source_env.get(env_key) not in (None, ""):
+            return source_env[env_key]
+        return default
+
+    provider = str(_pick("provider", "DEEPSEEK_PROVIDER", PROVIDER_HUAWEI_MAAS)).strip()
+    if provider not in VALID_PROVIDERS:
+        raise ConfigError(
+            f"Unsupported provider {provider!r}; expected one of {VALID_PROVIDERS}"
+        )
+
+    defaults = PROVIDER_DEFAULTS[provider]
+    base_url_raw = str(_pick("base_url", "DEEPSEEK_BASE_URL", defaults["base_url"]))
+    model = str(_pick("model", "DEEPSEEK_MODEL", defaults["model"]))
+    thinking_raw = _pick("thinking", "DEEPSEEK_THINKING", defaults["thinking"])
+    if thinking_raw is not None:
+        thinking = str(thinking_raw).strip()
+        if thinking not in VALID_THINKING:
+            raise ConfigError(
+                f"Invalid thinking value {thinking!r}; expected one of {VALID_THINKING}"
+            )
+    else:
+        thinking = None
+
+    max_completion_tokens = int(
+        _pick(
+            "max_completion_tokens",
+            "DEEPSEEK_MAX_COMPLETION_TOKENS",
+            defaults["max_completion_tokens"],
+        )
+    )
+    if max_completion_tokens <= 0:
+        raise ConfigError("max_completion_tokens must be positive")
+
+    allow_insecure_local = _parse_bool(
+        _pick("allow_insecure_local", "DEEPSEEK_ALLOW_INSECURE_LOCAL", False)
+    )
+    base_url = validate_base_url(base_url_raw, allow_insecure_local=allow_insecure_local)
+
+    timeout_seconds = float(
+        _pick("timeout_seconds", "DEEPSEEK_TIMEOUT_SECONDS", 60.0)
+    )
+    ledger_path = Path(
+        str(_pick("ledger_path", "DEEPSEEK_LEDGER_PATH", "harness_data/ledger.jsonl"))
+    )
+    rawlog_path = Path(
+        str(_pick("rawlog_path", "DEEPSEEK_RAWLOG_PATH", "harness_data/rawlog.jsonl"))
+    )
+
+    pricing_file = _pick("pricing_file", "DEEPSEEK_PRICING_FILE", None)
+    if pricing_file is not None:
+        pricing = PricingConfig.from_file(pricing_file)
+    elif "pricing" in file_cfg and isinstance(file_cfg["pricing"], dict):
+        providers_raw = file_cfg["pricing"].get("providers", file_cfg["pricing"])
+        pricing = PricingConfig(
+            providers={k: ProviderPrice.from_dict(v) for k, v in providers_raw.items()}
+        )
+    else:
+        pricing = PricingConfig.default()
+
+    budget_raw = file_cfg.get("budget")
+    if isinstance(budget_raw, dict):
+        budget = BudgetConfig.from_dict(budget_raw)
+    else:
+        budget = BudgetConfig()
+
+    max_retries = int(_pick("max_retries", "DEEPSEEK_MAX_RETRIES", 3))
+    retry_base_delay = float(_pick("retry_base_delay", "DEEPSEEK_RETRY_BASE_DELAY", 1.0))
+
+    return HarnessConfig(
+        provider=provider,
+        base_url=base_url,
+        model=model,
+        thinking=thinking,
+        max_completion_tokens=max_completion_tokens,
+        allow_insecure_local=allow_insecure_local,
+        timeout_seconds=timeout_seconds,
+        ledger_path=ledger_path,
+        rawlog_path=rawlog_path,
+        pricing=pricing,
+        budget=budget,
+        max_retries=max_retries,
+        retry_base_delay=retry_base_delay,
+    )

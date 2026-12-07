@@ -1,0 +1,189 @@
+"""CLI entry point for the experiment harness (`python -m experiments.harness`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from .config import PricingConfig, load_api_key, load_config
+from .fakeds import FakeDSServer
+from .ledger import BudgetStoppedError
+from .rawlog import recalculate_from_rawlog
+from .runner import ExperimentRunner
+
+
+def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", help="Path to JSON config file")
+    parser.add_argument("--provider", choices=("huawei_maas", "deepseek"))
+    parser.add_argument("--base-url", dest="base_url")
+    parser.add_argument("--model")
+    parser.add_argument("--thinking", choices=("enabled", "disabled"))
+    parser.add_argument("--max-completion-tokens", dest="max_completion_tokens", type=int)
+    parser.add_argument(
+        "--allow-insecure-local",
+        dest="allow_insecure_local",
+        action="store_true",
+        default=None,
+        help="Explicitly opt in to http://127.0.0.1 or http://localhost",
+    )
+    parser.add_argument("--timeout", dest="timeout_seconds", type=float)
+    parser.add_argument("--ledger", dest="ledger_path")
+    parser.add_argument("--rawlog", dest="rawlog_path")
+    parser.add_argument("--pricing", dest="pricing_file")
+
+
+def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
+    keys = (
+        "provider",
+        "base_url",
+        "model",
+        "thinking",
+        "max_completion_tokens",
+        "allow_insecure_local",
+        "timeout_seconds",
+        "ledger_path",
+        "rawlog_path",
+        "pricing_file",
+    )
+    return {k: getattr(ns, k) for k in keys if getattr(ns, k, None) is not None}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m experiments.harness",
+        description="Experiment harness for Huawei MaaS / DeepSeek with billing circuit-breaker",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Run a single prompt or JSONL batch")
+    _add_common_config_args(p_run)
+    p_run.add_argument("--experiment", required=True, help="Experiment ID (e.g. EXP-0)")
+    p_run.add_argument("--run-id", help="Run ID for single prompt")
+    p_run.add_argument("--prompt", help="Single user prompt text")
+    p_run.add_argument("--batch-jsonl", help="Path to JSONL file of tasks")
+    p_run.add_argument("--stream", action="store_true", help="Use SSE streaming")
+    p_run.add_argument(
+        "--skip-balance-check",
+        action="store_true",
+        help="Skip pre-batch balance check",
+    )
+
+    p_bal = sub.add_parser("balance", help="Check ledger status and provider balance")
+    _add_common_config_args(p_bal)
+    p_bal.add_argument("--experiment", default="EXP-0")
+
+    p_rec = sub.add_parser("recalc", help="Independently recalculate totals from rawlog")
+    p_rec.add_argument("--rawlog", required=True, help="Path to rawlog.jsonl")
+    p_rec.add_argument("--pricing", help="Optional path to pricing JSON")
+
+    p_fake = sub.add_parser("fakeds", help="Start local fake server on 127.0.0.1")
+    p_fake.add_argument("--port", type=int, default=18080)
+    p_fake.add_argument(
+        "--scenario",
+        default="huawei_smoke_receipt",
+        help="Comma-separated scenario names",
+    )
+    p_fake.add_argument("--balance-cny", default="1000.00")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "recalc":
+        pricing = (
+            PricingConfig.from_file(args.pricing)
+            if args.pricing
+            else PricingConfig.default()
+        )
+        summary = recalculate_from_rawlog(args.rawlog, pricing)
+        print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if summary.cost_diff_cny == 0 else 2
+
+    if args.command == "fakeds":
+        scenarios = [s.strip() for s in args.scenario.split(",") if s.strip()]
+        server = FakeDSServer(
+            scenarios=scenarios,
+            port=args.port,
+            balance_cny=args.balance_cny,
+        )
+        server.start()
+        print(f"FakeDSServer listening at {server.base_url} (scenarios={scenarios})")
+        try:
+            while True:
+                import time
+
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            server.stop()
+        return 0
+
+    cfg = load_config(
+        cli_args=_extract_cli_overrides(args),
+        config_file=args.config,
+    )
+    api_key = load_api_key()
+    runner = ExperimentRunner(config=cfg, api_key=api_key)
+
+    if args.command == "balance":
+        try:
+            bal, rep = runner.pre_batch_check(args.experiment)
+        except BudgetStoppedError as exc:
+            print(exc.report.format_text())
+            return 3
+        print(bal.message)
+        print(rep.format_text())
+        return 0
+
+    if args.command == "run":
+        if args.batch_jsonl:
+            tasks = [
+                json.loads(line)
+                for line in Path(args.batch_jsonl).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            batch = runner.run_batch(
+                experiment_id=args.experiment,
+                tasks=tasks,
+                check_balance=not args.skip_balance_check,
+            )
+            if batch.balance_check:
+                print(batch.balance_check.message)
+            if batch.budget_report:
+                print(batch.budget_report.format_text())
+            return 3 if batch.stopped_by_budget else 0
+
+        if not args.prompt:
+            parser.error("Either --prompt or --batch-jsonl is required")
+        run_id = args.run_id or f"{args.experiment}-single"
+        try:
+            res = runner.run_single(
+                experiment_id=args.experiment,
+                run_id=run_id,
+                messages=[{"role": "user", "content": args.prompt}],
+                stream=args.stream,
+            )
+        except BudgetStoppedError as exc:
+            print(exc.report.format_text())
+            return 3
+        print(
+            json.dumps(
+                {
+                    "experiment_id": res.experiment_id,
+                    "run_id": res.run_id,
+                    "status": res.status,
+                    "attempts": res.attempts,
+                    "total_cost_cny": str(res.total_cost_cny),
+                    "effective_max_completion_tokens": res.effective_max_completion_tokens,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0 if res.status == "ok" else 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
