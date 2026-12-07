@@ -499,5 +499,183 @@ class RelaySanitizeTests(unittest.TestCase):
             with self.assertRaises(PrecheckError):
                 run_relay_unpack(big_zip, os.path.join(td, "inbox_cnt"), None, False, lambda _s: None, max_files=0)
 
+    def test_m1_binary_magic_required_and_strings_scanned(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 伪装后缀（.png/.PNG/.woff 存含密码文本，带或不带 NUL）一律拒绝
+            for fname, payload in (
+                ("fake_nul.png", b"\x00password=FakePngPass99\n"),
+                ("fake_upper.PNG", b"password=FakeUpperPng99\n"),
+                ("fake_font.woff", b"\x00db_pass=FakeWoffPass88\n"),
+                ("fake_ttf.ttf", b"not-a-ttf-header\x00secret=BadTtf77\n"),
+            ):
+                ob = os.path.join(td, "ob_" + fname.replace(".", "_"))
+                os.makedirs(ob, exist_ok=True)
+                with open(os.path.join(ob, fname), "wb") as fh:
+                    fh.write(payload)
+                rc, _, err = _run_cli(["relay", "pack", ob, "-o", os.path.join(td, fname + ".zip")])
+                self.assertEqual(rc, 2, "假魔数二进制未拒绝: %s -> %s" % (fname, err))
+                self.assertIn(fname, err)
+
+            # 2) 真魔数 PNG 里夹带可打印 ASCII 密码（>=6 字符）必须经 strings 复扫拦住
+            ob_embed = os.path.join(td, "ob_embed")
+            os.makedirs(ob_embed, exist_ok=True)
+            with open(os.path.join(ob_embed, "secret.png"), "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00password=HiddenPngSecret99\x00")
+            rc_e, out_e, err_e = _run_cli(["relay", "pack", ob_embed, "-o", os.path.join(td, "embed.zip")])
+            self.assertEqual(rc_e, 1, "真魔数 PNG 内嵌密码未被 strings 复扫拦住: %s %s" % (out_e, err_e))
+
+            # 3) 干净真魔数图片/字体全部放行
+            ob_clean = os.path.join(td, "ob_clean")
+            os.makedirs(ob_clean, exist_ok=True)
+            _write(os.path.join(ob_clean, "clean.md"), "仅监听 LOOPBACK。\n")
+            for fname, hdr in (
+                ("ok.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+                ("ok.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"),
+                ("ok.gif", b"GIF89a\x01\x00\x01\x00\x00"),
+                ("ok.bmp", b"BM\x00\x00\x00\x00"),
+                ("ok.webp", b"RIFF\x10\x00\x00\x00WEBP\x00"),
+                ("ok.woff", b"wOFF\x00\x01\x00\x00"),
+                ("ok.woff2", b"wOF2\x00\x01\x00\x00"),
+                ("ok.ttf", b"\x00\x01\x00\x00\x00\x0c"),
+                ("ok.otf", b"OTTO\x00\x0c\x00\x00"),
+            ):
+                with open(os.path.join(ob_clean, fname), "wb") as fh:
+                    fh.write(hdr)
+            rc_c, out_c, err_c = _run_cli(["relay", "pack", ob_clean, "-o", os.path.join(td, "clean.zip")])
+            self.assertEqual(rc_c, 0, "合法魔数静态资源被误拦: %s %s" % (out_c, err_c))
+
+    def test_m2_mixed_utf8_and_gbk_encoding_both_scanned(self):
+        from precheck.sanitize import scan_directory
+        with tempfile.TemporaryDirectory() as td:
+            ob = os.path.join(td, "ob_mixed")
+            os.makedirs(ob, exist_ok=True)
+            # UTF-8 中文敏感标签（密码=、账号=、负责人：）中夹入一对 GBK 字节，强制触发混编码多路扫描
+            mixed_bytes = (
+                "密码=MixedSecret99\n".encode("utf-8")
+                + "测试".encode("gbk")
+                + b"\n"
+                + "账号=emp_mixed01\n".encode("utf-8")
+                + "负责人：张伟\n".encode("utf-8")
+                + "工号=GbkUser88\n".encode("gbk")
+            )
+            with open(os.path.join(ob, "mixed.txt"), "wb") as fh:
+                fh.write(mixed_bytes)
+
+            # 自写引擎 + gitleaks 均必须检出中文标签
+            _, hits_self = scan_directory(ob, require_gitleaks=False)
+            self_lines = {h["line"] for h in hits_self}
+            self.assertTrue({1, 3, 4, 5}.issubset(self_lines), "混编码自写引擎漏检行: %r" % (hits_self,))
+
+            _, hits_both = scan_directory(ob, require_gitleaks=True)
+            gl_rules = [h["rule_id"] for h in hits_both if h["rule_id"].startswith("GITLEAKS:")]
+            self.assertGreater(len(gl_rules), 0, "混编码 gitleaks 未命中: %r" % (hits_both,))
+
+            rc, out, err = _run_cli(["relay", "pack", ob, "-o", os.path.join(td, "mixed.zip")])
+            self.assertEqual(rc, 1, "混编码文件未被 relay pack 拒绝: %s %s" % (out, err))
+
+    def test_m4_two_segment_code_prefix_only_blocks_three_segment_domains(self):
+        # 7 个三段及以上内网域名：自写引擎与 gitleaks 都必须拦截
+        bad_domains = [
+            "sys.core-bank.corp",
+            "os.prod.corp.internal",
+            "json.prod.corp",
+            "java.core.corp",
+            "io.corebank.com",
+            "log.prod-ops.corp",
+            "self.prod.corp",
+        ]
+        for dom in bad_domains:
+            line = "目标节点为 %s 请核对。" % dom
+            hits_self = scan_text(line, "m4.md")
+            self.assertTrue(
+                any(h["rule_id"] == "HOSTNAME" for h in hits_self),
+                "M4 自写引擎漏拦三段域名 %s: %r" % (dom, hits_self),
+            )
+            hits_gl = scan_texts_with_gitleaks([("m4.md", line)], require_gitleaks=True)
+            self.assertTrue(
+                any("precheck-internal-hostname" in h["rule_id"] for h in hits_gl),
+                "M4 gitleaks 漏拦三段域名 %s: %r" % (dom, hits_gl),
+            )
+
+        # 两段式代码引用（前缀 + 恰好一个标签）保持 0 误拦
+        ok_code_refs = "使用 logger.info、self.dev、java.io 与 java.net 输出日志。\n"
+        self.assertEqual(scan_text(ok_code_refs, "ok.md"), [])
+        self.assertEqual(scan_texts_with_gitleaks([("ok.md", ok_code_refs)], require_gitleaks=True), [])
+
+    def test_mqyvrrm6_gitleaks_and_override_warning_gaps(self):
+        import subprocess
+        from unittest import mock
+        from precheck.errors import PrecheckError
+        from precheck.gitleaks_engine import GITLEAKS_VERSION, file_sha256, verify_gitleaks_version
+
+        # 缺口 1：去掉 gitleaks 版本校验 -> 伪造 version=8.29.0、stdin=[] 时仍必须拒绝
+        def _fake_wrong_ver(cmd, **kwargs):
+            if len(cmd) > 1 and cmd[1] == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="8.29.0\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+
+        with mock.patch("precheck.gitleaks_engine.subprocess.run", side_effect=_fake_wrong_ver):
+            with self.assertRaises(PrecheckError):
+                scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+
+        # 缺口 2：版本比较恒通过 -> 直接测 verify_gitleaks_version 拒绝不匹配版本、放行匹配版本
+        with mock.patch(
+            "precheck.gitleaks_engine.subprocess.run",
+            return_value=subprocess.CompletedProcess(["gitleaks", "version"], 0, stdout="9.9.9\n", stderr=""),
+        ):
+            with self.assertRaises(PrecheckError):
+                verify_gitleaks_version("gitleaks", expected_version=GITLEAKS_VERSION)
+        with mock.patch(
+            "precheck.gitleaks_engine.subprocess.run",
+            return_value=subprocess.CompletedProcess(["gitleaks", "version"], 0, stdout="v%s\n" % GITLEAKS_VERSION, stderr=""),
+        ):
+            self.assertEqual(verify_gitleaks_version("gitleaks", expected_version=GITLEAKS_VERSION), GITLEAKS_VERSION)
+
+        # 缺口 3：退出码 >= 2 但 stdout 是合法 JSON 列表 -> 仍必须拒绝
+        ver_ok = subprocess.CompletedProcess(["gitleaks", "version"], 0, stdout="%s\n" % GITLEAKS_VERSION, stderr="")
+        for rc2_stdout in ("[]", '[{"RuleID":"x","StartLine":1,"Description":"x"}]'):
+            bad_rc2 = subprocess.CompletedProcess(["gitleaks"], 2, stdout=rc2_stdout, stderr="")
+            with mock.patch("precheck.gitleaks_engine.subprocess.run", side_effect=[ver_ok, bad_rc2]):
+                with self.assertRaises(PrecheckError):
+                    scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+
+        # 缺口 4：命中项不是对象（如字符串/整数列表）-> 必须按 fail-closed 拒绝
+        non_obj = subprocess.CompletedProcess(["gitleaks"], 1, stdout='["not-a-dict"]', stderr="")
+        with mock.patch("precheck.gitleaks_engine.subprocess.run", side_effect=[ver_ok, non_obj]):
+            with self.assertRaises(PrecheckError):
+                scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+
+        # 缺口 5：去掉 --redact -> 断言实际传给 gitleaks stdin 的命令包含 --redact=100
+        seen_cmds = []
+
+        def _capture_cmd(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            if len(cmd) > 1 and cmd[1] == "version":
+                return ver_ok
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+
+        with mock.patch("precheck.gitleaks_engine.subprocess.run", side_effect=_capture_cmd):
+            scan_texts_with_gitleaks([("a.md", "hello")], require_gitleaks=True)
+        stdin_cmds = [c for c in seen_cmds if len(c) > 1 and c[1] == "stdin"]
+        self.assertEqual(len(stdin_cmds), 1)
+        self.assertTrue(
+            any(arg.startswith("--redact") for arg in stdin_cmds[0]),
+            "gitleaks stdin 缺少 --redact 参数: %r" % (stdin_cmds[0],),
+        )
+
+        # 缺口 6：非默认配置提示行（文本输出必须包含 [注意] 使用了非默认 rules 及 SHA-256）
+        with tempfile.TemporaryDirectory() as td:
+            ob = os.path.join(td, "ob")
+            os.makedirs(ob, exist_ok=True)
+            _write(os.path.join(ob, "clean.md"), "仅监听 LOOPBACK。\n")
+            custom_rules = os.path.join(td, "custom_rules.json")
+            with open("precheck/rules/default_redline_rules.json", "r", encoding="utf-8") as src_fh:
+                _write(custom_rules, src_fh.read())
+            expected_sha = file_sha256(custom_rules)
+            rc, out, err = _run_cli(["relay", "pack", ob, "-o", os.path.join(td, "b.zip"), "--rules", custom_rules])
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("[注意] 使用了非默认 rules：", out)
+            self.assertIn(expected_sha, out)
+
 if __name__ == "__main__":
     unittest.main()

@@ -350,5 +350,87 @@ class RedlineGuardTests(unittest.TestCase):
             res = evaluate_tool_call({"tool": "run_command", "command": cmd})
             self.assertEqual(res["decision"], "allow", "误拦正常命令: %s -> %r" % (cmd, res))
 
+    # --- mqyvrrm6 M3：事件格式认不出即 BLOCK（UNRECOGNIZED_EVENT）+ 常见别名与列表型 command ---
+    def test_m3_unrecognized_event_blocked_and_aliases_supported(self):
+        # 1) 非对象、空事件、缺工具名、shell 缺 command、写/未知工具缺 path -> 一律 UNRECOGNIZED_EVENT
+        bad_events = [
+            None,
+            [],
+            "git push",
+            123,
+            {},
+            {"command": "git status"},
+            {"tool": "bash"},
+            {"tool": "run_command", "command": ""},
+            {"tool": "bash", "command": 42},
+            {"tool": "bash", "command": []},
+            {"tool": "write_file"},
+            {"tool": "custom_editor", "content": "hello"},
+        ]
+        for ev in bad_events:
+            res = evaluate_tool_call(ev)
+            self.assertEqual(res["decision"], "block", "未拦截非法/空事件: %r -> %r" % (ev, res))
+            self.assertEqual(res["rule_id"], "UNRECOGNIZED_EVENT", "%r -> %r" % (ev, res))
+
+        # 2) 常见嵌套/别名与列表型 command 均正确解析并拦截危险动作
+        alias_blocks = [
+            ({"tool_name": "bash", "tool_input": {"command": "git push"}}, {}, "GIT_WRITE"),
+            ({"name": "run_command", "arguments": {"cmd": "git commit -m x"}}, {}, "GIT_WRITE"),
+            ({"name": "run_command", "arguments": '{"commandLine": "git push origin main"}'}, {}, "GIT_WRITE"),
+            ({"tool": "shell", "input": {"command": ["git", "push", "origin", "main"]}}, {}, "GIT_WRITE"),
+            (
+                {"tool_name": "edit_file", "tool_input": {"filePath": "docs/approved.md"}},
+                {"approved_files": ["docs/approved.md"]},
+                "APPROVED_FILE_WRITE",
+            ),
+            (
+                {"name": "patch", "arguments": {"paths": ["src/ok.java", "docs/approved.md"]}},
+                {"approved_files": ["docs/approved.md"]},
+                "APPROVED_FILE_WRITE",
+            ),
+            (
+                {"tool": "write_file", "input": {"file": "docs/approved.md"}},
+                {"approved_files": ["docs/approved.md"]},
+                "APPROVED_FILE_WRITE",
+            ),
+        ]
+        for ev, cfg, expected_rule in alias_blocks:
+            res = evaluate_tool_call(ev, config=cfg)
+            self.assertEqual(res["decision"], "block", "别名事件漏拦: %r -> %r" % (ev, res))
+            self.assertEqual(res["rule_id"], expected_rule, "%r -> %r" % (ev, res))
+
+        # 3) 列表型只读命令正常放行
+        ok_list = evaluate_tool_call({"tool": "shell", "args": {"command": ["git", "status"]}})
+        self.assertEqual(ok_list["decision"], "allow", ok_list)
+
+        # 4) CLI --event 传空 {} 或非对象 [] 返回 exit 1 且审计日志不崩溃
+        with tempfile.TemporaryDirectory() as td:
+            for name, raw_json in (("empty.json", "{}"), ("list.json", "[]")):
+                ev_path = os.path.join(td, name)
+                audit_path = os.path.join(td, name + ".audit.jsonl")
+                with open(ev_path, "w", encoding="utf-8") as fh:
+                    fh.write(raw_json)
+                rc, out, err = _run_cli(["redline-guard", "--event", ev_path, "--audit-log", audit_path, "--json"])
+                self.assertEqual(rc, 1, out + err)
+                data = json.loads(out)
+                self.assertEqual(data["rule_id"], "UNRECOGNIZED_EVENT")
+                self.assertTrue(os.path.isfile(audit_path))
+
+    # --- mqyvrrm6 缺口 7：只读工具带 action=write 仍按写操作受控 ---
+    def test_mqyvrrm6_readonly_tool_with_write_action_blocked(self):
+        cfg = {"approved_files": ["docs/approved.md"]}
+        res_write = evaluate_tool_call(
+            {"tool": "read_file", "action": "write", "path": "docs/approved.md"},
+            config=cfg,
+        )
+        self.assertEqual(res_write["decision"], "block", res_write)
+        self.assertEqual(res_write["rule_id"], "APPROVED_FILE_WRITE")
+
+        res_read = evaluate_tool_call(
+            {"tool": "read_file", "action": "read", "path": "docs/approved.md"},
+            config=cfg,
+        )
+        self.assertEqual(res_read["decision"], "allow", res_read)
+
 if __name__ == "__main__":
     unittest.main()

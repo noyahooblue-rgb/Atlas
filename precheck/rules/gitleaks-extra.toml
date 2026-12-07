@@ -108,7 +108,7 @@ secretGroup = 1
   [[rules.allowlists]]
   regexTarget = "secret"
   regexes = [
-    '''(?i)^(?:logger|log|self|this|super|system|console|math|json|object|string|arrays|collections|objects|files|paths|sys|os|io|java|javax|jakarta|org\.junit|org\.mockito|org\.springframework|com\.demo)\.''',
+    '''(?i)^(?:logger|log|self|this|super|system|console|math|json|object|string|arrays|collections|objects|files|paths|sys|os|re|io|java|javax|jakarta|lombok|precheck|unittest)\.[^.]+$''',
     '''(?i)\.(?:java|py|js|ts|md|txt|json|xml|yml|yaml|toml|properties|html|css|sql|sh|bat|ps1|log|csv|zip|jar|class|png|jpg|svg)$''',
   ]
 

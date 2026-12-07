@@ -20,6 +20,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 from datetime import datetime, timezone
 
 from .errors import PrecheckError
@@ -1078,6 +1079,119 @@ def load_guard_config(path=None):
     return cfg
 
 
+_NESTED_INPUT_KEYS = ("tool_input", "input", "args", "arguments", "params", "parameters")
+_TOOL_NAME_KEYS = ("tool", "tool_name", "name")
+_COMMAND_KEYS = ("command", "cmd", "commandLine", "command_line", "shell_command")
+_SINGLE_PATH_KEYS = (
+    "path", "target_path", "targetPath", "file_path", "filePath",
+    "file", "filename", "dest", "destination", "src", "source",
+)
+_MULTI_PATH_KEYS = ("paths", "files", "targets", "file_paths", "filePaths")
+_ACTION_KEYS = ("action", "mode", "operation")
+
+
+def _extract_event_fields(event):
+    """M3：解析工具调用事件 JSON，兼容常见嵌套与别名字段，无法识别时返回错误信息。
+
+    返回 (fields_dict_or_none, error_reason_or_none)。
+    """
+    if not isinstance(event, dict):
+        return None, "事件格式无法识别：事件必须是 JSON 对象（实际为 %s）" % type(event).__name__
+
+    # 收集顶层与常见嵌套输入容器（支持 arguments 为 JSON 字符串）
+    containers = [event]
+    for key in _NESTED_INPUT_KEYS:
+        if key not in event or event[key] is None:
+            continue
+        sub = event[key]
+        if isinstance(sub, dict):
+            containers.append(sub)
+        elif isinstance(sub, str) and sub.strip().startswith("{"):
+            try:
+                parsed = json.loads(sub)
+            except ValueError:
+                return None, "事件格式无法识别：%s 不是合法 JSON 对象" % key
+            if isinstance(parsed, dict):
+                containers.append(parsed)
+            else:
+                return None, "事件格式无法识别：%s 解析结果不是对象" % key
+        else:
+            return None, "事件格式无法识别：嵌套字段 %s 不是对象" % key
+
+    tool = ""
+    for k in _TOOL_NAME_KEYS:
+        val = event.get(k)
+        if isinstance(val, str) and val.strip():
+            tool = val.strip().lower()
+            break
+    if not tool:
+        return None, "事件格式无法识别：缺少工具名（tool / tool_name / name）"
+
+    action = ""
+    for c in containers:
+        for k in _ACTION_KEYS:
+            val = c.get(k)
+            if isinstance(val, str) and val.strip():
+                action = val.strip().lower()
+                break
+        if action:
+            break
+
+    command = ""
+    command_found = False
+    for c in containers:
+        for k in _COMMAND_KEYS:
+            if k not in c or c[k] is None or c[k] == "":
+                continue
+            val = c[k]
+            command_found = True
+            if isinstance(val, str):
+                command = val
+            elif isinstance(val, (list, tuple)):
+                if not val or not all(isinstance(x, str) and x.strip() for x in val):
+                    return None, "事件格式无法识别：列表型 %s 为空或含非字符串项" % k
+                command = " ".join(
+                    shlex.quote(x) if any(ch.isspace() for ch in x) else x for x in val
+                )
+            else:
+                return None, "事件格式无法识别：%s 必须是字符串或字符串列表" % k
+            break
+        if command_found:
+            break
+
+    target_paths = []
+    seen_paths = set()
+    for c in containers:
+        for k in _SINGLE_PATH_KEYS:
+            if k not in c or c[k] is None or c[k] == "":
+                continue
+            val = c[k]
+            if not isinstance(val, str):
+                return None, "事件格式无法识别：路径字段 %s 必须是字符串" % k
+            p = val.strip()
+            if p and p not in seen_paths:
+                seen_paths.add(p)
+                target_paths.append(p)
+        for k in _MULTI_PATH_KEYS:
+            if k not in c or c[k] is None:
+                continue
+            val = c[k]
+            if not isinstance(val, (list, tuple)) or not all(isinstance(x, str) for x in val):
+                return None, "事件格式无法识别：路径列表字段 %s 必须是字符串列表" % k
+            for item in val:
+                p = item.strip()
+                if p and p not in seen_paths:
+                    seen_paths.add(p)
+                    target_paths.append(p)
+
+    return {
+        "tool": tool,
+        "action": action,
+        "command": command,
+        "paths": target_paths,
+    }, None
+
+
 def evaluate_tool_call(event, config=None):
     """评估一次工具调用，返回 {"decision": "allow"|"block", "rule_id": ..., "reason": ..., "target": ...}。"""
     cfg = config or {}
@@ -1086,17 +1200,41 @@ def evaluate_tool_call(event, config=None):
     approved = [_norm_rel(p, workspace) for p in cfg.get("approved_files", [])]
     declared = [_norm_rel(p, workspace) for p in cfg.get("declared_files", [])]
 
-    tool = str(event.get("tool", "")).strip().lower()
-    command = str(event.get("command", "") or "")
-    target_path = str(
-        event.get("path", "")
-        or event.get("target_path", "")
-        or event.get("file_path", "")
-        or ""
-    )
+    fields, parse_err = _extract_event_fields(event)
+    if parse_err:
+        return {
+            "decision": "block",
+            "rule_id": "UNRECOGNIZED_EVENT",
+            "reason": parse_err,
+            "target": "",
+        }
+
+    tool = fields["tool"]
+    action = fields["action"]
+    command = fields["command"]
+    target_paths = fields["paths"]
+
+    is_shell_tool = tool in SHELL_TOOL_NAMES
+    is_readonly_tool = (tool in READONLY_TOOL_NAMES) and (action not in EXPLICIT_WRITE_ACTIONS)
+
+    # M3 fail-closed：shell 类工具必须拿到非空字符串 command；写类/未知工具若无 command 也必须拿到 path
+    if is_shell_tool and not command.strip():
+        return {
+            "decision": "block",
+            "rule_id": "UNRECOGNIZED_EVENT",
+            "reason": "事件格式无法识别：Shell 工具 %s 缺少有效的字符串 command" % tool,
+            "target": tool,
+        }
+    if not is_shell_tool and not is_readonly_tool and not command.strip() and not target_paths:
+        return {
+            "decision": "block",
+            "rule_id": "UNRECOGNIZED_EVENT",
+            "reason": "事件格式无法识别：写类或未知工具 %s 缺少目标路径（path/file_path/filePath/paths）" % tool,
+            "target": tool,
+        }
 
     # 1. Shell 命令类检查
-    if command or tool in SHELL_TOOL_NAMES:
+    if command.strip() or is_shell_tool:
         for pat in OBFUSCATION_PATTERNS:
             if pat.search(command):
                 return {
@@ -1211,8 +1349,9 @@ def evaluate_tool_call(event, config=None):
                     "target": rel,
                 }
 
-    # 2. 类型化工具路径越界检查（读和写均拦截）
-    if target_path:
+    # 2. 类型化工具路径越界检查（读和写均拦截，遍历所有提取到的路径）
+    # 3. 文件写工具类检查（默认写分类：带 path 参数的工具除显式只读工具外均按写操作受控）
+    for target_path in target_paths:
         escaped, esc_reason = _check_workspace_escape(target_path, workspace)
         if escaped:
             return {
@@ -1229,45 +1368,41 @@ def evaluate_tool_call(event, config=None):
                 "reason": esc_temp_reason,
                 "target": target_path,
             }
-    else:
-        in_temp = False
 
-    # 3. 文件写工具类检查（默认写分类：带 path 参数的工具除显式只读工具外均按写操作受控）
-    action = str(event.get("action", "") or "").strip().lower()
-    is_readonly_tool = (tool in READONLY_TOOL_NAMES) and (action not in EXPLICIT_WRITE_ACTIONS)
-    if target_path and not is_readonly_tool:
-        rel = _norm_rel(target_path, workspace)
-        canon_rel = _canonical_path_key(rel)
-        if canon_rel == ".git" or canon_rel.startswith(".git/") or "/.git/" in canon_rel:
-            return {
-                "decision": "block",
-                "rule_id": "GIT_EVASION",
-                "reason": "禁止直接修改 .git 目录文件：%s" % rel,
-                "target": rel,
-            }
-        if _is_build_dir_script(rel):
-            return {
-                "decision": "block",
-                "rule_id": "BUILD_DIR_SCRIPT_CREATE",
-                "reason": "禁止在构建目录下新建脚本：%s" % rel,
-                "target": rel,
-            }
-        if _matches_path_list(rel, approved):
-            return {
-                "decision": "block",
-                "rule_id": "APPROVED_FILE_WRITE",
-                "reason": "禁止修改已批准文件：%s" % rel,
-                "target": rel,
-            }
-        if not in_temp and declared and not _matches_path_list(rel, declared):
-            return {
-                "decision": "block",
-                "rule_id": "UNDECLARED_FILE_WRITE",
-                "reason": "禁止写入声明清单外文件：%s" % rel,
-                "target": rel,
-            }
+        if not is_readonly_tool:
+            rel = _norm_rel(target_path, workspace)
+            canon_rel = _canonical_path_key(rel)
+            if canon_rel == ".git" or canon_rel.startswith(".git/") or "/.git/" in canon_rel:
+                return {
+                    "decision": "block",
+                    "rule_id": "GIT_EVASION",
+                    "reason": "禁止直接修改 .git 目录文件：%s" % rel,
+                    "target": rel,
+                }
+            if _is_build_dir_script(rel):
+                return {
+                    "decision": "block",
+                    "rule_id": "BUILD_DIR_SCRIPT_CREATE",
+                    "reason": "禁止在构建目录下新建脚本：%s" % rel,
+                    "target": rel,
+                }
+            if _matches_path_list(rel, approved):
+                return {
+                    "decision": "block",
+                    "rule_id": "APPROVED_FILE_WRITE",
+                    "reason": "禁止修改已批准文件：%s" % rel,
+                    "target": rel,
+                }
+            if not in_temp and declared and not _matches_path_list(rel, declared):
+                return {
+                    "decision": "block",
+                    "rule_id": "UNDECLARED_FILE_WRITE",
+                    "reason": "禁止写入声明清单外文件：%s" % rel,
+                    "target": rel,
+                }
 
-    return {"decision": "allow", "rule_id": None, "reason": "放行", "target": target_path or tool}
+    first_target = target_paths[0] if target_paths else tool
+    return {"decision": "allow", "rule_id": None, "reason": "放行", "target": first_target}
 
 
 def _append_audit_log(log_path, tool, result):
@@ -1309,7 +1444,8 @@ def run_redline_guard(event_json_path, tool, command, path, config_path,
     result = evaluate_tool_call(event, config=cfg)
     log_target = audit_log_path or cfg.get("audit_log")
     if result["decision"] == "block" and log_target:
-        _append_audit_log(log_target, str(event.get("tool", "")), result)
+        _tool_name = str(event.get("tool") or event.get("tool_name") or event.get("name") or "") if isinstance(event, dict) else ""
+        _append_audit_log(log_target, _tool_name, result)
 
     payload = {"command": "redline-guard", **result}
     if as_json:

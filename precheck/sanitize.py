@@ -380,6 +380,16 @@ def _extract_base64_decoded_chunks(s):
     return decoded_list
 
 
+def _is_allowed_two_segment_code_ref(cand_lower, code_prefixes):
+    """M4：只放行“前缀 + 恰好一个标签”的两段式代码引用（如 logger.info、self.dev、java.io），
+    三段及以上（如 sys.core-bank.corp、os.prod.corp.internal）一律照报。"""
+    parts = cand_lower.split(".")
+    if len(parts) != 2:
+        return False
+    prefix_with_dot = parts[0] + "."
+    return any(p.lower() == prefix_with_dot for p in code_prefixes)
+
+
 def _scan_single_string(
     line,
     rel_path,
@@ -456,7 +466,7 @@ def _scan_single_string(
         ext = cand_lower.rsplit(".", 1)[-1]
         if ext in ignore_exts:
             continue
-        if any(cand_lower.startswith(p.lower()) for p in code_prefixes):
+        if _is_allowed_two_segment_code_ref(cand_lower, code_prefixes):
             continue
         _emit("HOSTNAME", "检测到域名或主机名")
         host_hit = True
@@ -754,62 +764,133 @@ def scan_text(text, rel_path, rules=None):
     return hits
 
 
-# 仅放行显式后缀白名单里的真二进制静态资源；其他任何含 NUL 字节的文件一律拒绝跳过
+# 仅放行显式后缀白名单且文件头魔数匹配的真二进制静态资源；
+# 其余任何假后缀、未知二进制或含 NUL 文件一律拒绝；真二进制再抽可打印 ASCII 串复扫。
 DEFAULT_ALLOWED_BINARY_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp",
     ".woff", ".woff2", ".ttf", ".otf", ".eot",
 })
 
+PRINTABLE_ASCII_RUN_RE = re.compile(rb"[ -~]{6,}")
 
-def decode_file_for_scan(raw, rel_path, allowed_binary_exts=None):
-    """按 BOM（UTF-16LE/BE、UTF-8-SIG）-> UTF-8 -> GBK/GB18030 解码文本；
-    仅放行显式白名单后缀的真二进制，其他含 NUL 或不可解码文件返回拒绝标记。
 
-    返回 (text_or_none, status):
-      - status in ("utf-16-le", "utf-16-be", "utf-8-sig", "utf-8", "gbk", "gb18030"): 成功解码为文本
-      - status == "allowed_binary": 显式白名单内的真二进制资源
-      - status == "rejected_binary": 含 NUL 字节且不在白名单，必须拒绝
-      - status == "undecodable": 非法编码且无法按 UTF-8/GBK/GB18030 解码，必须拒绝
+def _matches_binary_magic(ext, raw):
+    """校验常见图片与字体文件头魔数，防止把含敏感文本的伪装文件改成 .png/.woff 绕过扫描。"""
+    ext = ext.lower()
+    if ext == ".png":
+        return raw.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return raw.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return raw.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".bmp":
+        return raw.startswith(b"BM")
+    if ext == ".ico":
+        return raw.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00"))
+    if ext == ".webp":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    if ext == ".woff":
+        return raw.startswith(b"wOFF")
+    if ext == ".woff2":
+        return raw.startswith(b"wOF2")
+    if ext == ".ttf":
+        return raw.startswith((b"\x00\x01\x00\x00", b"true"))
+    if ext == ".otf":
+        return raw.startswith(b"OTTO")
+    if ext == ".eot":
+        return len(raw) >= 36 and raw[34:36] == b"LP"
+    return False
+
+
+def _extract_printable_ascii_strings(raw, min_len=6):
+    """类似 strings：从魔数校验通过的二进制中抽取长度 >= min_len 的可打印 ASCII 串。"""
+    pat = PRINTABLE_ASCII_RUN_RE if min_len == 6 else re.compile(rb"[ -~]{%d,}" % min_len)
+    runs = [m.group(0).decode("ascii") for m in pat.finditer(raw)]
+    return "\n".join(runs)
+
+
+def decode_file_candidates(raw, rel_path, allowed_binary_exts=None):
+    """返回 (texts_list, status)：
+      - 若后缀在白名单内，必须同时校验文件头魔数：
+        * 魔数不符 -> ([], "rejected_binary")
+        * 魔数符合 -> ([ascii_strings] 或 [], "allowed_binary")，抽取 >=6 字符可打印 ASCII 串复扫
+      - 若含 NUL（且非 UTF-16 BOM）且不在白名单 -> ([], "rejected_binary")
+      - 文本文件（含混编码文件）：按所有能解码的方式各生成一路文本（UTF-8 errors=replace、GBK、GB18030），
+        去重后全部送审，任一路命中即拦；若三路严格解码均失败且无敏感命中仍按 undecodable 拒绝。
     """
     exts = DEFAULT_ALLOWED_BINARY_EXTS if allowed_binary_exts is None else frozenset(
         x.lower() if x.startswith(".") else "." + x.lower() for x in allowed_binary_exts
     )
+    ext = os.path.splitext(rel_path)[1].lower()
+
+    # 0. 白名单二进制后缀：无论是否含 NUL，一律强制校验文件头魔数
+    if ext in exts:
+        if _matches_binary_magic(ext, raw):
+            ascii_text = _extract_printable_ascii_strings(raw, min_len=6)
+            return ([ascii_text] if ascii_text else []), "allowed_binary"
+        return [], "rejected_binary"
 
     # 1. BOM 识别（UTF-16LE / UTF-16BE / UTF-8-SIG）
     if raw.startswith(b"\xff\xfe") and not raw.startswith(b"\xff\xfe\x00\x00"):
         try:
-            return raw.decode("utf-16"), "utf-16-le"
+            return [raw.decode("utf-16")], "utf-16-le"
         except UnicodeDecodeError:
-            return None, "rejected_binary"
+            return [], "rejected_binary"
     if raw.startswith(b"\xfe\xff"):
         try:
-            return raw.decode("utf-16"), "utf-16-be"
+            return [raw.decode("utf-16")], "utf-16-be"
         except UnicodeDecodeError:
-            return None, "rejected_binary"
-    if raw.startswith(b"\xef\xbb\xbf"):
-        try:
-            text = raw.decode("utf-8-sig")
-            if "\x00" in text:
-                ext = os.path.splitext(rel_path)[1].lower()
-                return (None, "allowed_binary") if ext in exts else (None, "rejected_binary")
-            return text, "utf-8-sig"
-        except UnicodeDecodeError:
-            pass
+            return [], "rejected_binary"
 
-    # 2. 含 NUL 字节（非 UTF-16 BOM）：仅放行显式后缀白名单里的真二进制
-    if b"\x00" in raw:
-        ext = os.path.splitext(rel_path)[1].lower()
-        if ext in exts:
-            return None, "allowed_binary"
-        return None, "rejected_binary"
+    body = raw
+    has_utf8_bom = raw.startswith(b"\xef\xbb\xbf")
+    if has_utf8_bom:
+        body = raw[3:]
 
-    # 3. 严格 UTF-8 -> 回退 GBK -> 回退 GB18030（绝不用 errors="replace" 悄悄吞乱码）
+    # 2. 含 NUL 字节（非 UTF-16 BOM 且不在白名单）：一律拒绝
+    if b"\x00" in body:
+        return [], "rejected_binary"
+
+    # 3. 多编码各扫一遍（M2）：UTF-8（严格或 errors=replace）、GBK、GB18030
+    texts = []
+    seen_texts = set()
+
+    def _add_text(t):
+        if t not in seen_texts:
+            seen_texts.add(t)
+            texts.append(t)
+
+    strict_encs = []
     for enc in ("utf-8", "gbk", "gb18030"):
         try:
-            return raw.decode(enc), enc
+            decoded = body.decode(enc)
+            strict_encs.append(enc)
+            _add_text(decoded)
         except UnicodeDecodeError:
             continue
-    return None, "undecodable"
+
+    if "utf-8" not in strict_encs:
+        # 含非 UTF-8 字节（例如 UTF-8 中文里夹 GBK 字节）：补一路 UTF-8 errors=replace，
+        # 确保文件中的 UTF-8 中文标签（密码=、账号=、负责人：）不会被 GBK 解码成乱码而漏检
+        _add_text(body.decode("utf-8", errors="replace"))
+
+    if not strict_encs:
+        # 严格 UTF-8/GBK/GB18030 均失败：也补 GBK/GB18030 replace 以便先报真实敏感命中；
+        # 若最终无命中仍按 undecodable 拒绝（fail-closed）
+        _add_text(body.decode("gbk", errors="replace"))
+        _add_text(body.decode("gb18030", errors="replace"))
+        return texts, "undecodable"
+
+    primary_status = "utf-8-sig" if (has_utf8_bom and "utf-8" in strict_encs) else strict_encs[0]
+    return texts, primary_status
+
+
+def decode_file_for_scan(raw, rel_path, allowed_binary_exts=None):
+    """兼容旧接口：返回 (主文本或None, status)。"""
+    texts, status = decode_file_candidates(raw, rel_path, allowed_binary_exts=allowed_binary_exts)
+    if status in ("allowed_binary", "rejected_binary", "undecodable"):
+        return None, status
+    return (texts[0] if texts else ""), status
 
 
 def scan_directory_detailed(
@@ -829,6 +910,7 @@ def scan_directory_detailed(
     scanned_files = []
     allowed_binary_files = []
     rejected_files = []
+    undecodable_files = []
     file_texts = []
 
     for root, dirs, files in os.walk(target_dir):
@@ -843,23 +925,30 @@ def scan_directory_detailed(
             except OSError as exc:
                 raise PrecheckError("无法读取文件 %s：%s" % (full, exc))
 
-            text, status = decode_file_for_scan(raw, rel, allowed_binary_exts=allowed_binary_exts)
+            texts, status = decode_file_candidates(raw, rel, allowed_binary_exts=allowed_binary_exts)
             if status == "allowed_binary":
                 allowed_binary_files.append(rel)
-            elif status in ("rejected_binary", "undecodable"):
-                rejected_files.append("%s（%s）" % (rel, "含NUL非白名单文件" if status == "rejected_binary" else "无法按UTF-8/GBK解码"))
+                for t in texts:
+                    file_texts.append((rel, t))
+            elif status == "rejected_binary":
+                rejected_files.append("%s（非白名单二进制或文件头魔数不匹配）" % rel)
+            elif status == "undecodable":
+                undecodable_files.append("%s（无法按UTF-8/GBK/GB18030严格解码）" % rel)
+                for t in texts:
+                    file_texts.append((rel, t))
             else:
                 scanned_files.append(rel)
-                file_texts.append((rel, text))
+                for t in texts:
+                    file_texts.append((rel, t))
 
     if rejected_files:
         raise PrecheckError(
             "存在无法扫描的文件（拒绝悄悄跳过）：%s" % ", ".join(rejected_files)
         )
 
-    all_hits = []
-    if require_gitleaks:
-        all_hits.extend(
+    raw_hits = []
+    if require_gitleaks and file_texts:
+        raw_hits.extend(
             scan_texts_with_gitleaks(
                 file_texts,
                 gitleaks_bin=gitleaks_bin,
@@ -868,7 +957,20 @@ def scan_directory_detailed(
             )
         )
     for rel, text in file_texts:
-        all_hits.extend(scan_text(text, rel, rules=cfg))
+        raw_hits.extend(scan_text(text, rel, rules=cfg))
+
+    all_hits = []
+    seen_hits = set()
+    for h in raw_hits:
+        key = (h["file"], h["line"], h["rule_id"])
+        if key not in seen_hits:
+            seen_hits.add(key)
+            all_hits.append(h)
+
+    if undecodable_files and not all_hits:
+        raise PrecheckError(
+            "存在无法扫描的文件（拒绝悄悄跳过）：%s" % ", ".join(undecodable_files)
+        )
 
     all_hits.sort(key=lambda x: (x["file"], x["line"], x["rule_id"]))
     return {

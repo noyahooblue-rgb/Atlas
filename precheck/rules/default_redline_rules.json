@@ -14,9 +14,10 @@
     "gradle", "pom", "out", "err", "tmp", "bak", "old", "new", "spec", "test"
   ],
   "allowed_code_prefixes": [
-    "com.demo.", "java.", "javax.", "org.junit.", "org.mockito.", "org.powermock.",
-    "org.springframework.", "org.apache.", "org.slf4j.", "org.hamcrest.",
-    "io.netty.", "lombok.", "precheck.", "unittest.", "os.", "sys.", "re.", "json."
+    "logger.", "log.", "self.", "this.", "super.", "system.", "console.",
+    "math.", "json.", "object.", "string.", "arrays.", "collections.",
+    "objects.", "files.", "paths.", "sys.", "os.", "re.", "io.",
+    "java.", "javax.", "jakarta.", "lombok.", "precheck.", "unittest."
   ],
   "allowed_role_titles": [
     "研发负责人", "测试负责人", "技术负责人", "总工程师", "架构师", "产品经理",
