@@ -1,5 +1,6 @@
 """Decimal billing ledger, dual-provider usage parser, dynamic token cap,
-cross-platform file locking, atomic reserve/settle, and crash recovery.
+cross-platform file locking, atomic reserve/settle, conservative fallback,
+and crash recovery.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from .config import BudgetConfig, PricingConfig, ProviderPrice
 
 ONE_MILLION = Decimal("1000000")
 UNKNOWN_USAGE_WARNING = "用量字段不认识"
+CONSERVATIVE_SETTLEMENT_NOTE = "按预扣保守结算"
 
 if os.name == "nt":
     import msvcrt
@@ -39,7 +41,6 @@ class FileLock:
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         self._fd = fd
         if os.name == "nt":
-            # Ensure at least 1 byte exists for msvcrt byte-range locking.
             if os.fstat(fd).st_size == 0:
                 os.write(fd, b"0")
             deadline = time.monotonic() + self.timeout
@@ -279,6 +280,19 @@ def calculate_cost_cny(
 
 
 @dataclass(frozen=True)
+class SettlementResult:
+    """Detailed result of settling a reservation."""
+
+    actual_cost_cny: Decimal
+    reserved_cost_cny: Decimal
+    is_peak_utc: bool
+    over_reservation: bool
+    over_reservation_cny: Decimal
+    conservative_settlement: bool = False
+    settlement_note: str | None = None
+
+
+@dataclass(frozen=True)
 class BudgetReport:
     """Structured budget status / stop report."""
 
@@ -293,14 +307,22 @@ class BudgetReport:
     experiment_remaining_to_stop_cny: Decimal
     completed_runs: int
     failed_runs: int
+    effective_total_cap_cny: Decimal | None = None
+    over_reservation_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        eff_total = (
+            self.effective_total_cap_cny
+            if self.effective_total_cap_cny is not None
+            else self.total_cap_cny
+        )
         return {
             "report_type": "预算停止报告",
             "experiment_id": self.experiment_id,
             "reason": self.reason,
             "total_spent_cny": str(self.total_spent_cny),
             "total_cap_cny": str(self.total_cap_cny),
+            "effective_total_cap_cny": str(eff_total),
             "total_remaining_cny": str(self.total_remaining_cny),
             "experiment_spent_cny": str(self.experiment_spent_cny),
             "experiment_cap_cny": str(self.experiment_cap_cny),
@@ -310,17 +332,24 @@ class BudgetReport:
             ),
             "completed_runs": self.completed_runs,
             "failed_runs": self.failed_runs,
+            "over_reservation_count": self.over_reservation_count,
         }
 
     def format_text(self) -> str:
+        eff_total = (
+            self.effective_total_cap_cny
+            if self.effective_total_cap_cny is not None
+            else self.total_cap_cny
+        )
         return (
             f"=== 预算停止报告 ({self.experiment_id}) ===\n"
             f"停止原因: {self.reason}\n"
             f"实验已花: {self.experiment_spent_cny} CNY / 停止线 {self.experiment_stop_line_cny} CNY "
             f"(实验上限 {self.experiment_cap_cny} CNY, 距停止线剩余 {self.experiment_remaining_to_stop_cny} CNY)\n"
-            f"总计已花: {self.total_spent_cny} CNY / 总上限 {self.total_cap_cny} CNY "
-            f"(总剩余 {self.total_remaining_cny} CNY)\n"
-            f"已完成轮次: {self.completed_runs} (失败轮次: {self.failed_runs})"
+            f"总计已花: {self.total_spent_cny} CNY / 硬线 {eff_total} CNY "
+            f"(名义总上限 {self.total_cap_cny} CNY, 距硬线剩余 {self.total_remaining_cny} CNY)\n"
+            f"已完成轮次: {self.completed_runs} (失败轮次: {self.failed_runs}, "
+            f"超预扣次数: {self.over_reservation_count})"
         )
 
 
@@ -353,9 +382,10 @@ class LedgerSnapshot:
 
     total_spent_cny: Decimal
     experiment_spent_cny: dict[str, Decimal]
-    run_spent_cny: dict[str, Decimal]
+    run_spent_cny: dict[tuple[str, str], Decimal]
     completed_runs_by_exp: dict[str, int]
     failed_runs_by_exp: dict[str, int]
+    over_reservations_by_exp: dict[str, int]
     open_reservations: dict[str, dict[str, Any]]
 
 
@@ -414,31 +444,39 @@ class BudgetLedger:
 
         total_spent = Decimal("0")
         exp_spent: dict[str, Decimal] = {}
-        run_spent: dict[str, Decimal] = {}
+        run_spent: dict[tuple[str, str], Decimal] = {}
+        over_by_exp: dict[str, int] = {}
         open_res: dict[str, dict[str, Any]] = {}
 
         for res_id, res in reserves.items():
             exp_id = str(res["experiment_id"])
             run_id = str(res["run_id"])
+            run_key = (exp_id, run_id)
             if res_id in settled:
-                cost = Decimal(str(settled[res_id].get("actual_cost_cny", "0")))
+                srec = settled[res_id]
+                cost = Decimal(str(srec.get("actual_cost_cny", "0")))
+                if srec.get("over_reservation"):
+                    over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
             else:
                 # In-flight or crashed before settle -> keep conservative reserved cost!
                 cost = Decimal(str(res["reserved_cost_cny"]))
                 open_res[res_id] = res
             total_spent += cost
             exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
-            run_spent[run_id] = run_spent.get(run_id, Decimal("0")) + cost
+            run_spent[run_key] = run_spent.get(run_key, Decimal("0")) + cost
 
         # Also account for any direct settle entries without a prior reserve (defensive)
         for res_id, srec in settled.items():
             if res_id not in reserves:
                 exp_id = str(srec["experiment_id"])
                 run_id = str(srec["run_id"])
+                run_key = (exp_id, run_id)
                 cost = Decimal(str(srec.get("actual_cost_cny", "0")))
+                if srec.get("over_reservation"):
+                    over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
                 total_spent += cost
                 exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
-                run_spent[run_id] = run_spent.get(run_id, Decimal("0")) + cost
+                run_spent[run_key] = run_spent.get(run_key, Decimal("0")) + cost
 
         completed_by_exp: dict[str, int] = {}
         failed_by_exp: dict[str, int] = {}
@@ -454,6 +492,7 @@ class BudgetLedger:
             run_spent_cny=run_spent,
             completed_runs_by_exp=completed_by_exp,
             failed_runs_by_exp=failed_by_exp,
+            over_reservations_by_exp=over_by_exp,
             open_reservations=open_res,
         )
 
@@ -468,20 +507,21 @@ class BudgetLedger:
         exp_cap = self.budget.experiment_cap(experiment_id)
         exp_stop = self.budget.experiment_stop_line(experiment_id)
         exp_spent = st.experiment_spent_cny.get(experiment_id, Decimal("0"))
+        eff_total = self.budget.effective_total_cap()
         return BudgetReport(
             experiment_id=experiment_id,
             reason=reason,
             total_spent_cny=st.total_spent_cny,
             total_cap_cny=self.budget.total_cap_cny,
-            total_remaining_cny=max(
-                Decimal("0"), self.budget.total_cap_cny - st.total_spent_cny
-            ),
+            effective_total_cap_cny=eff_total,
+            total_remaining_cny=max(Decimal("0"), eff_total - st.total_spent_cny),
             experiment_spent_cny=exp_spent,
             experiment_cap_cny=exp_cap,
             experiment_stop_line_cny=exp_stop,
             experiment_remaining_to_stop_cny=max(Decimal("0"), exp_stop - exp_spent),
             completed_runs=st.completed_runs_by_exp.get(experiment_id, 0),
             failed_runs=st.failed_runs_by_exp.get(experiment_id, 0),
+            over_reservation_count=st.over_reservations_by_exp.get(experiment_id, 0),
         )
 
     def reconcile_from_rawlog(self, rawlog_path: str | Path) -> int:
@@ -516,6 +556,9 @@ class BudgetLedger:
                     continue
                 if raw_rec.get("cost_cny") is not None:
                     actual_cost = Decimal(str(raw_rec["cost_cny"]))
+                    reserved_cost = Decimal(str(res["reserved_cost_cny"]))
+                    over_res = actual_cost > reserved_cost
+                    over_cny = (actual_cost - reserved_cost) if over_res else Decimal("0")
                     entry = {
                         "entry_type": "settle",
                         "timestamp_utc": self._now().isoformat(),
@@ -523,7 +566,10 @@ class BudgetLedger:
                         "experiment_id": res["experiment_id"],
                         "run_id": res["run_id"],
                         "provider": res["provider"],
+                        "reserved_cost_cny": str(reserved_cost),
                         "actual_cost_cny": str(actual_cost),
+                        "over_reservation": over_res,
+                        "over_reservation_cny": str(over_cny),
                         "reconciled_from_rawlog": True,
                     }
                     _append_jsonl_fsync(self.ledger_path, entry)
@@ -539,7 +585,8 @@ class BudgetLedger:
         requested_max_completion_tokens: int,
         tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> Reservation:
-        """Atomically check 3-tier budget caps, dynamically shrink max_completion_tokens,
+        """Atomically check 3-tier budget caps (with 2% total safety margin and
+        over-reservation circuit breaker), dynamically shrink max_completion_tokens,
         and persist a worst-case reservation with flush + fsync.
         """
         price = self.pricing.get(provider)
@@ -551,13 +598,27 @@ class BudgetLedger:
 
         with FileLock(self.lock_path):
             snap = self._read_snapshot_unlocked()
+            eff_total = self.budget.effective_total_cap()
             exp_stop = self.budget.experiment_stop_line(experiment_id)
             exp_spent = snap.experiment_spent_cny.get(experiment_id, Decimal("0"))
-            run_spent = snap.run_spent_cny.get(run_id, Decimal("0"))
+            run_spent = snap.run_spent_cny.get((experiment_id, run_id), Decimal("0"))
+            exp_over_cnt = snap.over_reservations_by_exp.get(experiment_id, 0)
 
-            if snap.total_spent_cny >= self.budget.total_cap_cny:
+            if exp_over_cnt >= self.budget.max_over_reservations_per_exp:
                 raise BudgetStoppedError(
-                    self.build_report(experiment_id, "预算停止：已达总预算上限", snap)
+                    self.build_report(
+                        experiment_id,
+                        f"预算停止：实验累计超预扣已达 {exp_over_cnt} 次（上限 {self.budget.max_over_reservations_per_exp} 次）",
+                        snap,
+                    )
+                )
+            if snap.total_spent_cny >= eff_total:
+                raise BudgetStoppedError(
+                    self.build_report(
+                        experiment_id,
+                        f"预算停止：已达总预算安全硬线 ({eff_total} CNY)",
+                        snap,
+                    )
                 )
             if exp_spent >= exp_stop:
                 raise BudgetStoppedError(
@@ -574,7 +635,7 @@ class BudgetLedger:
 
             rem_run = self.budget.single_run_cap_cny - run_spent
             rem_exp = exp_stop - exp_spent
-            rem_total = self.budget.total_cap_cny - snap.total_spent_cny
+            rem_total = eff_total - snap.total_spent_cny
             allowed_cost = min(rem_run, rem_exp, rem_total)
 
             rem_for_output = allowed_cost - input_worst_cost
@@ -635,12 +696,27 @@ class BudgetLedger:
         reservation: Reservation,
         parsed_usage: ParsedUsage,
         now_utc: datetime | None = None,
-    ) -> tuple[Decimal, bool]:
-        """Settle a reservation with exact actual cost and persist with flush + fsync."""
+    ) -> SettlementResult:
+        """Settle a reservation with exact actual cost (applying conservative floor
+        on unknown usage and flagging over-reservations) and persist with fsync.
+        """
         ts = now_utc or self._now()
-        actual_cost, peak = calculate_cost_cny(
+        computed_cost, peak = calculate_cost_cny(
             parsed_usage, self.pricing, reservation.provider, now_utc=ts
         )
+        settlement_note: str | None = None
+        if parsed_usage.warning == UNKNOWN_USAGE_WARNING:
+            actual_cost = max(computed_cost, reservation.reserved_cost_cny)
+            if actual_cost > computed_cost:
+                settlement_note = CONSERVATIVE_SETTLEMENT_NOTE
+        else:
+            actual_cost = computed_cost
+
+        over_res = actual_cost > reservation.reserved_cost_cny
+        over_res_cny = (
+            actual_cost - reservation.reserved_cost_cny if over_res else Decimal("0")
+        )
+
         record = {
             "entry_type": "settle",
             "timestamp_utc": ts.isoformat(),
@@ -655,14 +731,68 @@ class BudgetLedger:
             "usage_schema": parsed_usage.schema,
             "warning": parsed_usage.warning,
             "is_peak_utc": peak,
+            "reserved_cost_cny": str(reservation.reserved_cost_cny),
             "actual_cost_cny": str(actual_cost),
+            "over_reservation": over_res,
+            "over_reservation_cny": str(over_res_cny),
+            "conservative_settlement": settlement_note is not None,
+            "settlement_note": settlement_note,
         }
         with FileLock(self.lock_path):
             _append_jsonl_fsync(self.ledger_path, record)
-        return actual_cost, peak
+
+        return SettlementResult(
+            actual_cost_cny=actual_cost,
+            reserved_cost_cny=reservation.reserved_cost_cny,
+            is_peak_utc=peak,
+            over_reservation=over_res,
+            over_reservation_cny=over_res_cny,
+            conservative_settlement=settlement_note is not None,
+            settlement_note=settlement_note,
+        )
+
+    def settle_conservative_reservation(
+        self,
+        reservation: Reservation,
+        reason: str = CONSERVATIVE_SETTLEMENT_NOTE,
+        now_utc: datetime | None = None,
+    ) -> SettlementResult:
+        """Settle an uncertain error (timeout, disconnect, 5xx/429 without usage)
+        conservatively at the full reserved cost so the ledger never under-counts.
+        """
+        ts = now_utc or self._now()
+        peak = is_peak_utc(ts)
+        record = {
+            "entry_type": "settle",
+            "timestamp_utc": ts.isoformat(),
+            "reservation_id": reservation.reservation_id,
+            "experiment_id": reservation.experiment_id,
+            "run_id": reservation.run_id,
+            "provider": reservation.provider,
+            "is_peak_utc": peak,
+            "reserved_cost_cny": str(reservation.reserved_cost_cny),
+            "actual_cost_cny": str(reservation.reserved_cost_cny),
+            "over_reservation": False,
+            "over_reservation_cny": "0",
+            "conservative_settlement": True,
+            "settlement_note": CONSERVATIVE_SETTLEMENT_NOTE,
+            "reason": reason,
+        }
+        with FileLock(self.lock_path):
+            _append_jsonl_fsync(self.ledger_path, record)
+
+        return SettlementResult(
+            actual_cost_cny=reservation.reserved_cost_cny,
+            reserved_cost_cny=reservation.reserved_cost_cny,
+            is_peak_utc=peak,
+            over_reservation=False,
+            over_reservation_cny=Decimal("0"),
+            conservative_settlement=True,
+            settlement_note=CONSERVATIVE_SETTLEMENT_NOTE,
+        )
 
     def release_reservation(self, reservation: Reservation, reason: str) -> None:
-        """Release a reservation when a request failed with zero billable usage."""
+        """Release a reservation ONLY when the request definitely was not billed."""
         record = {
             "entry_type": "release",
             "timestamp_utc": self._now().isoformat(),
@@ -670,7 +800,10 @@ class BudgetLedger:
             "experiment_id": reservation.experiment_id,
             "run_id": reservation.run_id,
             "provider": reservation.provider,
+            "reserved_cost_cny": str(reservation.reserved_cost_cny),
             "actual_cost_cny": "0",
+            "over_reservation": False,
+            "over_reservation_cny": "0",
             "reason": reason,
         }
         with FileLock(self.lock_path):

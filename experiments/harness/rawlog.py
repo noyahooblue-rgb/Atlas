@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 from .config import PricingConfig
 from .ledger import (
+    UNKNOWN_USAGE_WARNING,
     FileLock,
     ParsedUsage,
     calculate_cost_cny,
@@ -57,6 +58,8 @@ class AuditSummary:
     total_reasoning_tokens: int
     ok_runs: int
     failed_runs: int
+    conservative_settlements: int
+    over_reservations: int
     warnings: list[str]
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,6 +79,8 @@ class AuditSummary:
             "total_reasoning_tokens": self.total_reasoning_tokens,
             "ok_runs": self.ok_runs,
             "failed_runs": self.failed_runs,
+            "conservative_settlements": self.conservative_settlements,
+            "over_reservations": self.over_reservations,
             "warnings": list(self.warnings),
         }
 
@@ -96,6 +101,8 @@ def recalculate_from_rawlog(
     total_miss = 0
     total_out = 0
     total_reasoning = 0
+    conservative_count = 0
+    over_res_count = 0
     run_final_status: dict[tuple[str, str], str] = {}
     warnings: list[str] = []
 
@@ -115,7 +122,12 @@ def recalculate_from_rawlog(
 
                 resp = rec.get("response")
                 raw_usage = resp.get("usage") if isinstance(resp, Mapping) else None
-                has_bill = raw_usage is not None or rec.get("cost_cny") is not None
+                is_conservative = bool(rec.get("conservative_settlement", False))
+                has_bill = (
+                    raw_usage is not None
+                    or rec.get("cost_cny") is not None
+                    or is_conservative
+                )
                 if not has_bill:
                     continue
 
@@ -127,24 +139,43 @@ def recalculate_from_rawlog(
                     if isinstance(ts_str, str)
                     else datetime.now(timezone.utc)
                 )
-                est_in = int(rec.get("est_input_tokens", 0))
-                parsed: ParsedUsage = parse_usage(
-                    raw_usage, fallback_input_tokens=est_in
+                reserved_cny = (
+                    Decimal(str(rec["reserved_cost_cny"]))
+                    if rec.get("reserved_cost_cny") is not None
+                    else None
                 )
-                recomputed, _peak = calculate_cost_cny(
-                    parsed, pricing, provider, now_utc=ts
-                )
+
+                if is_conservative and raw_usage is None and reserved_cny is not None:
+                    # M1: timeout / disconnect / 5xx without usage settled at reserved cost
+                    recomputed = reserved_cny
+                    conservative_count += 1
+                else:
+                    est_in = int(rec.get("est_input_tokens", 0))
+                    parsed: ParsedUsage = parse_usage(
+                        raw_usage, fallback_input_tokens=est_in
+                    )
+                    recomputed, _peak = calculate_cost_cny(
+                        parsed, pricing, provider, now_utc=ts
+                    )
+                    if parsed.warning == UNKNOWN_USAGE_WARNING:
+                        warnings.append(f"{run_id}: {parsed.warning}")
+                        if reserved_cny is not None:
+                            if reserved_cny > recomputed:
+                                conservative_count += 1
+                            recomputed = max(recomputed, reserved_cny)
+                    total_hit += parsed.hit_tokens
+                    total_miss += parsed.miss_tokens
+                    total_out += parsed.output_tokens
+                    total_reasoning += parsed.reasoning_tokens
+
+                if reserved_cny is not None and recomputed > reserved_cny:
+                    over_res_count += 1
+
                 total_cost += recomputed
                 if rec.get("cost_cny") is not None:
                     recorded_cost += Decimal(str(rec["cost_cny"]))
                 cost_by_exp[exp_id] = cost_by_exp.get(exp_id, Decimal("0")) + recomputed
                 cost_by_run[run_id] = cost_by_run.get(run_id, Decimal("0")) + recomputed
-                total_hit += parsed.hit_tokens
-                total_miss += parsed.miss_tokens
-                total_out += parsed.output_tokens
-                total_reasoning += parsed.reasoning_tokens
-                if parsed.warning:
-                    warnings.append(f"{run_id}: {parsed.warning}")
 
     ok_runs = sum(1 for st in run_final_status.values() if st == "ok")
     failed_runs = sum(1 for st in run_final_status.values() if st == "failed")
@@ -162,5 +193,7 @@ def recalculate_from_rawlog(
         total_reasoning_tokens=total_reasoning,
         ok_runs=ok_runs,
         failed_runs=failed_runs,
+        conservative_settlements=conservative_count,
+        over_reservations=over_res_count,
         warnings=warnings,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import urllib.error
@@ -39,11 +40,28 @@ class DSHTTPError(DSClientError):
 
 
 class DSTransportError(DSClientError):
-    """Network / timeout error."""
+    """Network / timeout error.
 
-    def __init__(self, message: str, is_timeout: bool = False) -> None:
+    ``request_sent_unknown`` is True whenever the request may already have
+    reached the server (timeout, disconnect while reading, etc.) and False ONLY
+    when we can prove the request was never transmitted (DNS failure,
+    connection refused).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        is_timeout: bool = False,
+        request_sent_unknown: bool = True,
+    ) -> None:
         self.is_timeout = is_timeout
+        self.request_sent_unknown = request_sent_unknown
         super().__init__(message)
+
+
+def _is_definitely_unsent(reason: Any) -> bool:
+    """Return True only for errors proving the HTTP request was never sent."""
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
 
 
 @dataclass(frozen=True)
@@ -256,11 +274,22 @@ class DSClient:
             ) from None
         except (TimeoutError, socket.timeout) as exc:
             msg = self.redactor.redact_text(f"Request timeout: {exc}")
-            raise DSTransportError(msg, is_timeout=True) from None
+            raise DSTransportError(
+                msg, is_timeout=True, request_sent_unknown=True
+            ) from None
         except urllib.error.URLError as exc:
             is_to = isinstance(exc.reason, (TimeoutError, socket.timeout))
+            unsent = _is_definitely_unsent(exc.reason)
             msg = self.redactor.redact_text(f"Transport error: {exc.reason}")
-            raise DSTransportError(msg, is_timeout=is_to) from None
+            raise DSTransportError(
+                msg, is_timeout=is_to, request_sent_unknown=not unsent
+            ) from None
+        except (http.client.HTTPException, ConnectionError, OSError) as exc:
+            unsent = _is_definitely_unsent(exc)
+            msg = self.redactor.redact_text(f"Transport error: {exc}")
+            raise DSTransportError(
+                msg, is_timeout=False, request_sent_unknown=not unsent
+            ) from None
 
         return self.redactor.redact_obj(payload), self.redactor.redact_obj(parsed)
 

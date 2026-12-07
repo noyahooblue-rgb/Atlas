@@ -12,6 +12,8 @@
     "single_run_cap_cny": "7",
     "stop_ratio": "0.80",
     "min_completion_tokens": 1024,
+    "total_safety_margin": "0.02",
+    "max_over_reservations_per_exp": 3,
     "experiment_caps_cny": {
       "EXP-0": "35",
       "EXP-2": "180",

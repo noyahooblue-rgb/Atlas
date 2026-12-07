@@ -118,6 +118,8 @@ class BudgetConfig:
     single_run_cap_cny: Decimal = Decimal("7")
     stop_ratio: Decimal = Decimal("0.80")
     min_completion_tokens: int = 1024
+    total_safety_margin: Decimal = Decimal("0.02")
+    max_over_reservations_per_exp: int = 3
     experiment_caps_cny: dict[str, Decimal] = field(
         default_factory=lambda: dict(DEFAULT_EXPERIMENT_CAPS_CNY)
     )
@@ -126,13 +128,25 @@ class BudgetConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> "BudgetConfig":
         caps_raw = data.get("experiment_caps_cny", DEFAULT_EXPERIMENT_CAPS_CNY)
         caps = {str(k): Decimal(str(v)) for k, v in caps_raw.items()}
+        margin = Decimal(str(data.get("total_safety_margin", "0.02")))
+        if margin < Decimal("0") or margin >= Decimal("1"):
+            raise ConfigError("total_safety_margin must be in [0, 1)")
+        max_over = int(data.get("max_over_reservations_per_exp", 3))
+        if max_over <= 0:
+            raise ConfigError("max_over_reservations_per_exp must be positive")
         return cls(
             total_cap_cny=Decimal(str(data.get("total_cap_cny", "1070"))),
             single_run_cap_cny=Decimal(str(data.get("single_run_cap_cny", "7"))),
             stop_ratio=Decimal(str(data.get("stop_ratio", "0.80"))),
             min_completion_tokens=int(data.get("min_completion_tokens", 1024)),
+            total_safety_margin=margin,
+            max_over_reservations_per_exp=max_over,
             experiment_caps_cny=caps,
         )
+
+    def effective_total_cap(self) -> Decimal:
+        """Hard total ceiling with safety margin (default total_cap * 0.98)."""
+        return self.total_cap_cny * (Decimal("1") - self.total_safety_margin)
 
     def experiment_cap(self, experiment_id: str) -> Decimal:
         if experiment_id not in self.experiment_caps_cny:

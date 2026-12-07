@@ -14,11 +14,15 @@ from .ledger import (
     BudgetReport,
     BudgetStoppedError,
     ParsedUsage,
+    SettlementResult,
     parse_usage,
 )
 from .rawlog import RawLogger
 from .redactor import MaskedSecret, SecretRedactor
 from .retry import RetryPolicy
+
+# HTTP status codes where the server explicitly rejected the request before billing.
+_EXPLICIT_UNBILLED_HTTP_CODES = frozenset({400, 401, 403, 404})
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,8 @@ class ExperimentRunner:
             max_consecutive_failures=config.max_retries,
             base_delay_seconds=config.retry_base_delay,
         )
-        # Reconcile any crashed-after-rawlog reservations on startup.
+        # Reconcile any crashed-after-rawlog reservations on startup; unlogged
+        # reservations remain counted at their conservative pre-reserved cost.
         self.reconciled_on_startup = self.ledger.reconcile_from_rawlog(
             config.rawlog_path
         )
@@ -168,22 +173,40 @@ class ExperimentRunner:
             except (DSHTTPError, DSTransportError) as exc:
                 consecutive_failures += 1
                 last_error = self.redactor.redact_exception(exc)
-                attempt_cost: Decimal | None = None
                 parsed_err_usage: ParsedUsage | None = None
-                peak_flag: bool | None = None
+                settlement: SettlementResult | None = None
 
                 if isinstance(exc, DSHTTPError) and exc.usage is not None:
+                    # Server returned explicit usage on error (e.g. 429 with usage)
                     parsed_err_usage = parse_usage(
                         exc.usage, fallback_input_tokens=reservation.est_input_tokens
                     )
-                    attempt_cost, peak_flag = self.ledger.settle_reservation(
+                    settlement = self.ledger.settle_reservation(
                         reservation, parsed_err_usage, now_utc=attempt_ts
                     )
-                    total_run_cost += attempt_cost
-                else:
+                    total_run_cost += settlement.actual_cost_cny
+                elif (
+                    isinstance(exc, DSHTTPError)
+                    and exc.status_code in _EXPLICIT_UNBILLED_HTTP_CODES
+                ):
+                    # Explicitly rejected before billing (400/401/403/404 without usage)
                     self.ledger.release_reservation(
-                        reservation, reason=f"attempt_{attempt}_error"
+                        reservation, reason=f"http_{exc.status_code}_unbilled"
                     )
+                elif isinstance(exc, DSTransportError) and not exc.request_sent_unknown:
+                    # Definitely never sent (connection refused / DNS failure)
+                    self.ledger.release_reservation(
+                        reservation, reason="transport_definitely_unsent"
+                    )
+                else:
+                    # Timeout, disconnect while reading, 5xx/429 without usage:
+                    # server may still bill -> settle conservatively at reserved cost!
+                    settlement = self.ledger.settle_conservative_reservation(
+                        reservation,
+                        reason=f"attempt_{attempt}_uncertain_error",
+                        now_utc=attempt_ts,
+                    )
+                    total_run_cost += settlement.actual_cost_cny
 
                 will_retry = (
                     self.retry_policy.is_retryable(exc)
@@ -222,8 +245,31 @@ class ExperimentRunner:
                             if parsed_err_usage is not None
                             else None
                         ),
-                        "cost_cny": str(attempt_cost) if attempt_cost is not None else None,
-                        "is_peak_utc": peak_flag,
+                        "reserved_cost_cny": str(reservation.reserved_cost_cny),
+                        "cost_cny": (
+                            str(settlement.actual_cost_cny)
+                            if settlement is not None
+                            else None
+                        ),
+                        "over_reservation": (
+                            settlement.over_reservation if settlement is not None else False
+                        ),
+                        "over_reservation_cny": (
+                            str(settlement.over_reservation_cny)
+                            if settlement is not None
+                            else "0"
+                        ),
+                        "conservative_settlement": (
+                            settlement.conservative_settlement
+                            if settlement is not None
+                            else False
+                        ),
+                        "settlement_note": (
+                            settlement.settlement_note if settlement is not None else None
+                        ),
+                        "is_peak_utc": (
+                            settlement.is_peak_utc if settlement is not None else None
+                        ),
                     }
                 )
                 if will_retry:
@@ -247,10 +293,10 @@ class ExperimentRunner:
                 resp_json.get("usage"),
                 fallback_input_tokens=reservation.est_input_tokens,
             )
-            actual_cost, peak_flag = self.ledger.settle_reservation(
+            settlement = self.ledger.settle_reservation(
                 reservation, parsed, now_utc=attempt_ts
             )
-            total_run_cost += actual_cost
+            total_run_cost += settlement.actual_cost_cny
 
             self.rawlog.append(
                 {
@@ -277,8 +323,13 @@ class ExperimentRunner:
                         "schema": parsed.schema,
                         "warning": parsed.warning,
                     },
-                    "cost_cny": str(actual_cost),
-                    "is_peak_utc": peak_flag,
+                    "reserved_cost_cny": str(settlement.reserved_cost_cny),
+                    "cost_cny": str(settlement.actual_cost_cny),
+                    "over_reservation": settlement.over_reservation,
+                    "over_reservation_cny": str(settlement.over_reservation_cny),
+                    "conservative_settlement": settlement.conservative_settlement,
+                    "settlement_note": settlement.settlement_note,
+                    "is_peak_utc": settlement.is_peak_utc,
                 }
             )
             self.ledger.record_run_outcome(experiment_id, run_id, "ok")
