@@ -1,0 +1,13 @@
+{
+  "max_files": 3,
+  "max_lines": 30,
+  "threshold_status": "阈值待定（默认值为占位，可按团队配置覆盖）",
+  "forbidden_patterns": [
+    "**/security/**",
+    "**/auth/**",
+    "**/core/**",
+    "**/*Mapper.xml",
+    "**/pom.xml",
+    "**/.github/**"
+  ]
+}

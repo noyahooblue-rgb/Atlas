@@ -1,0 +1,22 @@
+{
+  "canonical_stages": ["analyze", "design", "build", "delivery"],
+  "stage_aliases": {
+    "analyze": "analyze",
+    "req": "analyze",
+    "requirement": "analyze",
+    "design": "design",
+    "tech-design": "design",
+    "build": "build",
+    "impl": "build",
+    "test": "build",
+    "delivery": "delivery",
+    "deliver": "delivery",
+    "release": "delivery"
+  },
+  "stage_rules": {
+    "analyze": ["R1_FRONTMATTER_VERSION", "R2_BODY_HASH"],
+    "design": ["R1_FRONTMATTER_VERSION", "R2_BODY_HASH", "R3_TEST_DESIGN_SYNC"],
+    "build": ["R1_FRONTMATTER_VERSION", "R2_BODY_HASH", "R3_TEST_DESIGN_SYNC", "R4_RECEIPT_CONTRACT"],
+    "delivery": ["R1_FRONTMATTER_VERSION", "R2_BODY_HASH", "R3_TEST_DESIGN_SYNC", "R4_RECEIPT_CONTRACT", "R5_DELIVERY_PREREQ"]
+  }
+}

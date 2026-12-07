@@ -1,0 +1,85 @@
+# 严格遵守公开仓库与免费范围规则：
+# - 仅使用公开仓库免费的标准托管 ubuntu-latest / windows-latest runner
+# - 仅使用官方免费 action 并固定到明确版本标签
+# - 直接下载官方 MIT release 的 gitleaks 命令行单文件并核对固定 SHA-256（不使用 gitleaks Action）
+# - permissions 最小只读，无任何密钥，不打印环境变量、机器名或用户目录
+# - 触发仅用 push(gemini/*)、pull_request(precheck)、workflow_dispatch，不加定时触发
+name: precheck-python-matrix
+
+on:
+  push:
+    branches: ["gemini/*"]
+  pull_request:
+    branches: [precheck]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pinned gitleaks v8.30.1 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="8.30.1"
+          TGZ="gitleaks_${VER}_linux_x64.tar.gz"
+          EXPECTED_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/${TGZ}" -o "/tmp/${TGZ}"
+          echo "${EXPECTED_SHA256}  /tmp/${TGZ}" | sha256sum -c -
+          tar -xzf "/tmp/${TGZ}" -C "$HOME/.local/bin" gitleaks
+          chmod +x "$HOME/.local/bin/gitleaks"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/gitleaks" version
+
+      - name: Run precheck unit tests
+        run: python -m unittest discover -s precheck/tests -v
+
+  unittest-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned gitleaks v8.30.1 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "8.30.1"
+          $zip = "gitleaks_${ver}_windows_x64.zip"
+          $expected = "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e"
+          $dstDir = Join-Path $env:RUNNER_TEMP "gitleaks-bin"
+          New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP $zip
+          Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/${zip}" -OutFile $zipPath
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "gitleaks SHA-256 mismatch: expected $expected, got $actual"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $dstDir -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dstDir
+          & (Join-Path $dstDir "gitleaks.exe") version
+
+      - name: Run precheck unit tests (Windows)
+        shell: pwsh
+        run: python -m unittest discover -s precheck/tests -v

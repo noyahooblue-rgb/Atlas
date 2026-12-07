@@ -1,8 +1,8 @@
 # precheck — 提交前检查工具包
 
-用机器结果代替智能体自述的三个小工具，专为离线内网环境设计：
-纯 Python 标准库实现，不联网、不装任何第三方包，复制即用。
-对被检查的文件严格只读。
+用机器结果代替智能体自述的提交前检查工具包，专为离线内网环境设计：
+Python 侧仅使用标准库（不装任何第三方 pip 包），对被检查的文件严格只读；
+其中 `relay pack` / `relay unpack` 的脱敏扫描额外依赖离线带入的固定版本 `gitleaks v8.30.1` 单文件可执行程序（MIT 协议，需核对 SHA-256，找不到或版本不符时直接拒绝放行）。
 
 | 子命令 | 解决的问题 |
 | --- | --- |
@@ -210,6 +210,68 @@ python -m unittest discover -s precheck/tests -v
 - 文件名为非法 UTF-8 字节序列（如 POSIX 上的 GBK 字节文件名）时，
   清单可正常生成与读回，但终端与 `--json` 输出中的该文件名可能
   显示为替换字符。
-- 本工具在 Linux + Python 3.12 上开发测试，语法按 Python 3.8
-  兼容编写；Windows 特有路径形态（盘符、反斜杠）在代码中按
-  os.sep/altsep 统一处理，但未在真实 Windows 机器上跑过测试。
+- 本工具语法按 Python 3.8 兼容编写，已在 CI 中同时覆盖 Linux（Python 3.12 / 3.14）与 Windows（`windows-latest` + Python 3.12）双平台自动化测试。
+
+
+## 新增子命令（LOOP-A 工具大包）
+
+以下子命令 Python 侧仅使用标准库（`relay pack`/`unpack` 需配合离线带入的固定版本 `gitleaks v8.30.1` 单文件）、对被检文件只读，支持 `--json`、`--encoding`，退出码沿用 `0` 通过 / `1` 检查不通过 / `2` 参数或读取错误。
+
+### gate-lint（规格工作流门禁预演）
+```bat
+python -m precheck gate-lint specs/demo --stage analyze
+python -m precheck gate-lint specs/demo --stage delivery --stage-map custom_map.json
+```
+- 默认四阶段：`analyze` / `design` / `build` / `delivery`；可通过 `--stage-map` 指定自定义阶段别名与规则映射。
+- 必须显式传 `--stage` 或 `--rules`，无参调用直接退出 2。
+
+### approve-record / approve-verify（批准作废与台账防篡改）
+```bat
+python -m precheck approve-record approvals.json --doc req.md --approval-id D-101 --approver 技术负责人 --code-commit <SHA> --spec-commit <SHA>
+python -m precheck approve-verify approvals.json --base specs/demo --code-commit <SHA> --spec-commit <SHA>
+```
+- 正文哈希严格采用两步规范化：去 UTF-8 BOM、统一 CRLF → LF（剥离审批块后计算）；空格、标点等任何实质改动或文件改名/移动均报“批准已作废”。
+- 审批块交叉核对：在保持正文哈希剥离审批块的同时，台账还会单独记录文档审批块（`stage-approvals`）经去 BOM 与 CRLF → LF 规范化后的 `approval_block_sha256` 并封入台账防篡改哈希 `ledger_sha256`；私自修改、删除或从无到有新增审批块（无论改范围、批准人、日期还是批准号）均报“批准已作废（审批块被改）”，仅 BOM/CRLF 变化仍通过。
+- 修改台账中的批准号、批准人、日期或哈希字段会报“台账被改”。**安全边界说明**：`ledger_sha256` 密封为无私钥摘要，**防误改不防恶意篡改**；真正防恶意修改需将台账纳入独立受控仓或只读归档。
+- 提交号强绑定：`approve-verify` 必须提供 `--code-commit`/`--code-repo` 与 `--spec-commit`/`--spec-repo`，缺省或格式非法（须 7–40 位十六进制，前缀匹配较短方至少 7 位）均非零退出并报“未核对提交绑定”。
+
+### relay pack / relay unpack（一键往返、脱敏检查与一屏决策卡）
+```bat
+python -m precheck relay pack outbox -o bundle.zip --card-out decision-card.md
+python -m precheck relay unpack bundle.zip -o inbox
+```
+- 打包前按 `precheck/rules/default_redline_rules.json`（可用 `--rules` 替换）扫描 IP、主机名、URL、账号、密码/凭证键名（支持 `.` / `_` / `-` / 驼峰拆词）、无分隔符自由文本口令与前缀令牌、中文直连 URL/IP/主机名、真实姓名、验证码密钥、源码块及未替换为 `<HOME>` 的用户路径；命中即拒绝打包并报 `file:line`。
+- 多通道还原：除 NFKC 全角转半角、相邻行拼接、URL 百分号解码、`\uXXXX` 转义还原外，还会去除零宽字符（`U+200B`/`U+200C`/`U+200D`/`U+2060`/`U+FEFF`）、还原 HTML 实体（`&#x..;` / `&#..;` / `&amp;` 等）、还原 JSON 转义斜杠 `\/`，并解码标准与 URL-safe（含 `-`/`_`、无 `=` 补位、嵌在引号或更长字符串内）的 Base64 片段。**Base64 最小解码长度阈值**：编码串长度 `>= 12` 字符且解码后字节长度 `>= 8` 字节（兼顾短令牌检出与常规英文/中文文本零误报）。
+
+### whitelist-check / receipt-check / skill-backup / skill-restore
+```bat
+python -m precheck whitelist-check . --declared declared.txt --config precheck/rules/default_whitelist_config.json
+python -m precheck receipt-check receipt.json --test-plan test.md --code-commit <SHA>
+python -m precheck skill-backup my-skill -o backup.zip --manifest backup.json
+python -m precheck skill-restore backup.zip --manifest backup.json --target restored-skill
+```
+- **注意（whitelist-check）**：默认 `--max-files`（3）与 `--max-lines`（30）仅为占位值，**阈值待定**，实际使用时可通过 `--config` 配置文件覆盖。
+
+### redline-guard 与 test-static-check（全局钩子与测试静态检查）
+```bat
+python -m precheck redline-guard --config precheck/hooks/hooks.yaml --audit-log audit.jsonl --tool run_command --command "git status"
+python -m precheck test-static-check src/test
+```
+- `precheck/hooks/hooks.yaml` 提供全局 `before_tool_call` 阻塞钩子示例，不占用也不修改 git 全局 `core.hooksPath`，无需管理员权限；带 `path` 参数的工具默认按写操作受控（仅显式只读工具家族豁免），路径比对忽略大小写并剥离末尾点/空格与 NTFS ADS 流后缀（`::$DATA`），同时覆盖 `sed -i`/`perl -pi`/`python` 写文件/`truncate`/`dd of=`/`install`/`rsync`/`ln`/`chmod`/`curl -o`/`wget -O`/PowerShell `WriteAllText`、`cd` 相对路径及 `time`/`nohup`/`timeout`/`nice`/`command`/`xargs`/`exec`/子 shell 包装。
+- **诚实安全边界（必读）**：`redline-guard` 是**尽力拦截，不是完备防线**；真正把门关死必须在操作系统/环境层做到：**把已批准文件设为只读，并确保推送凭据不进入 AI 执行环境**。
+- **事件 JSON 约定（fail-closed）**：`redline-guard --event <file.json>` 必须传入 JSON 对象；工具名支持顶层 `tool` / `tool_name` / `name`；参数可位于顶层或嵌套在 `tool_input` / `input` / `args` / `arguments`（支持 JSON 字符串）/ `params` / `parameters` 中；命令字段支持 `command` / `cmd` / `commandLine` / `command_line` / `shell_command`（字符串或非空字符串列表，列表会自动拼成命令行）；路径字段支持 `path` / `target_path` / `targetPath` / `file_path` / `filePath` / `file` / `filename` / `dest` / `destination` / `src` / `source` 及列表字段 `paths` / `files` / `targets` / `file_paths` / `filePaths`；动作字段支持 `action` / `mode` / `operation`（只读工具带 `write`/`edit`/`delete` 等写动作仍按写受控）。若事件不是对象、缺少工具名、Shell 工具拿不到有效字符串命令、或写类/未知工具拿不到目标路径，一律 `BLOCK`（`rule_id: UNRECOGNIZED_EVENT`）。
+- **钩子调用方约束**：集成 `redline-guard` 时，**任何非零退出码（包括配置文件读取或解析失败返回的退出码 `2`）都必须按 `BLOCK` 处理**，绝不可将退出码 `2` 当作放行。
+- `allowed_temp_dir`（配置项或 `--allowed-temp-dir` 参数）：指定相对于工作区根的临时目录，目录内创建/写入临时文件自动放行（不受 `UNDECLARED_FILE_WRITE` 拦截），但通过 `..` 或符号链接逃出该临时目录时仍按 `WORKSPACE_ESCAPE` 拦截。
+- `test-static-check` 除 `Runtime.exec`、`ProcessBuilder`、`Socket`/`ServerSocket`/`HttpClient`、越界写文件外，同样检出 Java 8 的 `new URL(...).openStream()` / `.openConnection()` 及 `HttpURLConnection` / `URLConnection`。
+
+### gitleaks 脱敏引擎与固定版本校验（cnk2x7c6）
+- 引擎：`gitleaks v8.30.1`（MIT，官方 release 单文件，不使用 GitHub Action）：
+  - Linux x64（`gitleaks_8.30.1_linux_x64.tar.gz`）SHA-256：`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`
+  - Windows x64（`gitleaks_8.30.1_windows_x64.zip`）SHA-256：`d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e`
+- 规则配置：`precheck/rules/gitleaks-extra.toml`（`[extend] useDefault = true`），补充工号/账号、中文角色+人名、英文大小写混写人名、`captchaKey`、内网主机名/IP/URL（含中文直连）、任意位置大小写无关键值口令与占位符 `allowlist`。
+- 薄前置还原层：`precheck/gitleaks_engine.py` 先还原零宽字符、全角 NFKC、HTML 实体、`\uXXXX`、JSON `\/` 与 `\"`、CSV `""`、URL `%XX` 及跨两行拼接，再交 `gitleaks stdin --max-decode-depth 5` 扫描并将命中行号映射回原 `file:line`。
+- 保底策略（fail-closed）：`relay pack` / `relay unpack` 每次调用都会校验 `gitleaks version == 8.30.1` 并强制传入 `--ignore-gitleaks-allow`（禁用行内 `gitleaks:allow` 绕过）；显式传入 `--gitleaks-bin` 无效时直接报错绝不回退默认路径；仅接受退出码 `0` + 空列表 `[]` 或退出码 `1` + 非空列表，其余一律报错拒绝；打包前强断言待打包文件与已扫描文件集合一致（按 BOM 识别 UTF-16LE/BE/UTF-8-SIG，否则 UTF-8 失败回退 GBK，仅放行显式后缀白名单里的真二进制，其余含 NUL 文件一律拒绝）；自写 `sanitize.py` 保留为第二道防线，两边任一命中即拦。
+- 离线带入与 SHA-256 核对示例：
+  - Linux：`sha256sum gitleaks_8.30.1_linux_x64.tar.gz` 核对 `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb` 后解压到 `~/.local/bin/gitleaks`（或通过 `--gitleaks-bin` 指定）。
+  - Windows：`Get-FileHash -Algorithm SHA256 gitleaks_8.30.1_windows_x64.zip` 核对 `d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e` 后解压 `gitleaks.exe` 加入 `PATH`（或通过 `--gitleaks-bin` 指定）。
+- `test-static-check` 已覆盖 Java 8 `InetAddress.getByName` / `getAllByName` / `getByAddress` / `getLocalHost` / `isReachable` 等 DNS 解析网络访问。
