@@ -106,3 +106,8 @@ python -m experiments.harness run `
 - 对 `sk-` 前缀密钥，复用到 `precheck` 分支的 `precheck-free-text-secret` 扫描规则。
 - 因华为云 ModelArts MaaS 密钥为 86 位非 `sk-` 字符串，本跑台以 `SecretRedactor` 按**精确密钥值**统一替换为 `<已隐藏>` 作为主防线，覆盖：原文、大小写 URL 百分号编码、标准/URL-safe/Basic 偏移 Base64 编码、十六进制、反转、对半/三段/12 字符滑动窗口切片、去除零宽字符/`-`/换行及大小写不敏感归一化匹配、敏感头键名及 `Authorization: Bearer/Basic` 模式，作用于 `repr`/日志/异常/错误体/HTTP 200 回显响应。
 - **仍不覆盖的形态说明**：任意自定义加密/压缩编码、JSON `\uXXXX` Unicode 转义碎片、短于 12 字符的极短片段（如首尾各 11 字符），以及 `abc...xyz` 类的有损截断掩码，不在脱敏覆盖范围内（如需防此类泄密须避免在业务代码中主动拼装输出密钥碎片）。
+
+### 动态输出上限与 `--min-completion-tokens`
+
+- `budget.min_completion_tokens`（默认 `1024`）仅在**剩余预算把请求上限压低**（`max_affordable < requested_max_completion_tokens`）且压低后低于该阈值时触发预算停止；调用方在预算充足时显式传入更小上限（例如 `--max-completion-tokens 16` 做近零成本连通性探测）会按原样发出，不被 `1024` 下限拦截。
+- 可通过 CLI 参数 `--min-completion-tokens <N>` 覆盖配置文件中的 `budget.min_completion_tokens`。

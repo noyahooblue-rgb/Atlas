@@ -1068,7 +1068,10 @@ class BudgetLedger:
 
             max_affordable = int((rem_for_output * ONE_MILLION) // worst_output)
             effective_max = min(requested_max_completion_tokens, max_affordable)
-            if effective_max < self.budget.min_completion_tokens:
+            if (
+                max_affordable < requested_max_completion_tokens
+                and effective_max < self.budget.min_completion_tokens
+            ):
                 raise BudgetStoppedError(
                     self.build_report(
                         experiment_id,

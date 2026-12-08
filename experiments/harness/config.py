@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
@@ -398,6 +398,12 @@ def load_config(
         budget = BudgetConfig.from_dict(budget_raw)
     else:
         budget = BudgetConfig()
+
+    if cli.get("min_completion_tokens") is not None:
+        cli_min_tokens = int(cli["min_completion_tokens"])
+        if cli_min_tokens <= 0:
+            raise ConfigError("min_completion_tokens must be positive")
+        budget = replace(budget, min_completion_tokens=cli_min_tokens)
 
     max_retries = int(_pick("max_retries", "DEEPSEEK_MAX_RETRIES", 3))
     retry_base_delay = float(_pick("retry_base_delay", "DEEPSEEK_RETRY_BASE_DELAY", 1.0))
