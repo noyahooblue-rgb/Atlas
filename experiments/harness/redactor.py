@@ -112,7 +112,7 @@ def _redact_b64_token_containing(text: str, inner: str) -> str:
 def _derive_variants(secret: str) -> tuple[list[str], list[re.Pattern[str]], list[str]]:
     """Generate exact string variants and normalized/offset regex patterns for a secret."""
     if not secret:
-        return [], []
+        return [], [], []
 
     variants: set[str] = {secret}
     patterns: list[re.Pattern[str]] = []

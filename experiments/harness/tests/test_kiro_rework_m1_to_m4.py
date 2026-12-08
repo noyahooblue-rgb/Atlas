@@ -69,7 +69,7 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
                     self.assertEqual(len(srv2.state.recorded_requests), 0)
 
                     # Conservatively settled at reserved cost (NOT 0)
-                    expected_reserved = Decimal("0.016386")
+                    expected_reserved = Decimal("0.016530")
                     self.assertEqual(res.total_cost_cny, expected_reserved)
                     self.assertEqual(
                         runner.ledger.snapshot().total_spent_cny, expected_reserved
@@ -286,14 +286,14 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
                 )
                 res = runner.run_single("EXP-0", "drop-1", [{"role": "user", "content": "hi"}])
                 self.assertEqual(res.status, "failed")
-                self.assertEqual(res.total_cost_cny, Decimal("0.016386"))
+                self.assertEqual(res.total_cost_cny, Decimal("0.016530"))
                 self.assertEqual(
-                    runner.ledger.snapshot().total_spent_cny, Decimal("0.016386")
+                    runner.ledger.snapshot().total_spent_cny, Decimal("0.016530")
                 )
                 audit = recalculate_from_rawlog(
                     tmp_path / "drop_rawlog.jsonl", PricingConfig.default()
                 )
-                self.assertEqual(audit.total_cost_cny, Decimal("0.016386"))
+                self.assertEqual(audit.total_cost_cny, Decimal("0.016530"))
                 self.assertEqual(audit.cost_diff_cny, Decimal("0"))
 
             # 2. Dynamically shrunk max_completion_tokens is actually sent over the wire

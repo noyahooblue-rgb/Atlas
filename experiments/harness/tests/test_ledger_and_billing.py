@@ -157,8 +157,14 @@ class TestBillingMathAndUsage(unittest.TestCase):
         self.assertEqual(cost, Decimal("0.000600"))
 
     def test_estimate_input_tokens_rule(self) -> None:
-        est = estimate_input_tokens([{"role": "user", "content": "测试中文abcdefg"}])
-        self.assertEqual(est, 7)
+        est_zero = estimate_input_tokens(
+            [{"role": "user", "content": "测试中文abcdefg"}],
+            fixed_overhead=0,
+            per_message_overhead=0,
+        )
+        self.assertEqual(est_zero, 7)
+        est_default = estimate_input_tokens([{"role": "user", "content": "测试中文abcdefg"}])
+        self.assertEqual(est_default, 7 + 64 + 8)
 
 
 class TestReworkSafeguardsM1ToM4(unittest.TestCase):
@@ -188,7 +194,7 @@ class TestReworkSafeguardsM1ToM4(unittest.TestCase):
                 self.assertEqual(res.status, "failed")
                 # est_input = 4 (4 CJK chars) -> 4*2/1e6 = 0.000008
                 # max_completion = 2048 -> 2048*8/1e6 = 0.016384 => reserved = 0.016392
-                expected_reserved = Decimal("0.016392")
+                expected_reserved = Decimal("0.016536")
                 self.assertEqual(res.total_cost_cny, expected_reserved)
                 self.assertEqual(runner.ledger.snapshot().total_spent_cny, expected_reserved)
 

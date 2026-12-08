@@ -55,11 +55,22 @@ python -m experiments.harness recalc `
   --rawlog harness_data\rawlog.jsonl `
   --pricing experiments\harness\pricing.sample.json
 
-# E. 账本与原始日志完整性检查（严格只读，退出码 0=正常，2=末尾有未换行残行，1=中部损坏）
+# E. 账本与原始日志完整性检查（严格只读，退出码 0=正常，1=损坏，2=末尾未换行残行，3=文件不存在）
 python -m experiments.harness verify `
   --ledger harness_data\ledger.jsonl `
   --rawlog harness_data\rawlog.jsonl
 ```
+
+### 子命令退出码对照表
+
+| 退出码 | `verify` | `run` / `balance` | `recalc` |
+| --- | --- | --- | --- |
+| `0` | 账本与日志完整无损 | 正常完成 | 重算成功且无差额 |
+| `1` | 存在坏行、字段违规、UTF-8 损坏、无换行非 JSON 或末尾残片超阈值 | 单次运行失败（`status=failed`） | `rawlog.jsonl` 存在坏行/非法 UTF-8（报错含行号，无 traceback） |
+| `2` | 末尾存在未换行残行（只读未修改） | — | 重算完成但与账面费用存在差额 |
+| `3` | **目标文件不存在（`status=missing`）** | **触发预算停止（打印预算停止报告）** | — |
+
+> **脚本集成提醒**：`verify` 的退出码 `3` 表示**文件不存在**，而 `run` / `balance` 的退出码 `3` 表示**预算停止**；自动化脚本务必按子命令分别判断退出码语义。
 
 ## 3. 本地假服务器演练（不联网、不花钱）
 
@@ -87,12 +98,16 @@ python -m experiments.harness run `
     1. 切换到已修正的 `(provider, model, max_tokens_param)` 组合（例如将 `max_completion_tokens` 切换为 `max_tokens`）；
     2. 备份并归档旧 `ledger.jsonl`（保留作费用审计依据），在配置中指向新的账本路径并从总预算中人工扣除旧账本已花金额。
 - **请求前动态封顶与防少记保守结算**：
-  - 发请求前按最坏价估算输入（中文 1 字 1 令牌、其他 3 字符 1 令牌，取大）并动态下调输出上限（下调后 `< 1024` 停发）；
+  - 发请求前按最坏价估算输入（中文 1 字 1 令牌、其他 3 字符 1 令牌取大，并默认叠加对话模板固定开销 `input_token_fixed_overhead=64` 与每条消息开销 `input_token_per_message_overhead=8`，防止极短 prompt 触发误判超预扣）并动态下调输出上限（仅在剩余预算压低上限且 `< min_completion_tokens` 时停发）；
   - 仅在可确认请求未发出（连接被拒、DNS 失败）或服务端明确拒绝且无用量（400/401/402/403/404/413/422 无 `usage`）时释放预扣；
   - 超时、读回复断线、HTTP 200 畸形 JSON/SSE（含结构异常）、HTTP 3xx、5xx/429 无 `usage` 一律**按预扣保守结算**；200 回执 `usage` 缺失或字段不认识时取 `max(按字段算的金额, 该次预扣金额)`。
-- **崩溃隔离修复（`.crash-*`）、只读原则与中部坏行人工处理步骤**：
+- **崩溃隔离修复（`.crash-*`）、可配置阈值、只读原则与人工恢复步骤**：
   - **只读与写入分离**：`snapshot`、`balance`、`recalc`、`verify` 均为**严格只读**，遇到末尾残片只报告不修改原文件；仅在写入路径（`reserve`/`settle`/`release`/`record_run_outcome`/`rawlog.append`）的 `FileLock` 内执行末尾 seek 检查与修复；
-  - **末尾 seek 修复与防清零保护**：检查文件末尾单字节，仅在末尾非 `\n` 时向回扫描。若末尾字节本身是完整合法的 JSON 对象（仅缺 `\n`），只补写 `\n` 不丢弃；若非合法 JSON 且满足安全阈值（`<= 1 MiB` 且文件内存在合法换行），则将残字节原样保存到同目录 `*.crash-<UTC>`、截断并 `fsync`（账本追加 `crash_repair`）；若非空文件完全找不到换行或待丢弃字节超过 `1 MiB`，直接抛 `LedgerCorruptionError` 拒绝静默清零；
+  - **末尾 seek 修复与防清零保护**：检查文件末尾单字节，仅在末尾非 `\n` 时向回扫描。若末尾字节本身是完整合法的 JSON 对象（仅缺 `\n`），只补写 `\n` 不丢弃；若非合法 JSON 且满足安全阈值（默认 `1 MiB = 1048576` 字节且文件内存在合法换行），则将残字节原样保存到同目录 `*.crash-<UTC>`、截断并 `fsync`（账本追加 `crash_repair`）；若非空文件完全找不到换行或待丢弃字节超过阈值，直接抛 `LedgerCorruptionError` 拒绝静默清零；
+  - **可配置丢弃上限（`max_crash_repair_discard_bytes`）**：默认 `1048576`（1 MiB），支持通过配置文件 `budget.max_crash_repair_discard_bytes`、环境变量 `DEEPSEEK_MAX_CRASH_REPAIR_DISCARD_BYTES` 或 CLI `--max-crash-repair-discard-bytes <N>` 调整（优先级：`CLI > 配置文件 > 环境变量 > 默认 1 MiB`）；
+  - **超过阈值或全新账本首行截断的人工恢复步骤**：
+    - *场景 A（末尾残片超过阈值）*：先备份原文件并运行 `verify` 确认字节数与最后一行内容；若确认为单条超大日志（如含长上下文的 `rawlog` 残行），可临时调大 `--max-crash-repair-discard-bytes` 后再启动，或人工截断至最后一个 `\n` 并将残片另存备查；
+    - *场景 B（全新账本首行写入中途断电，全文件无 `\n` 且非合法 JSON）*：由于防清零保护拒绝自动截断为 0 字节，请先备份该文件，确认其仅含一条未写完的首行残片且 `rawlog.jsonl` 无已计费记录后，将该残片文件移出/归档，再重新启动跑台生成全新账本。
   - **先写 `rawlog.jsonl` 再写账本 `settle`**：若在两者之间崩溃，重启时 `reconcile_from_rawlog` 会自动按原始日志补记真实费用与输出封顶违约标记；
   - **账本中部坏行（`LedgerCorruptionError`）人工处理步骤**：
     1. 立即备份 `ledger.jsonl` 与 `rawlog.jsonl`；
@@ -105,7 +120,14 @@ python -m experiments.harness run `
 
 - 对 `sk-` 前缀密钥，复用到 `precheck` 分支的 `precheck-free-text-secret` 扫描规则。
 - 因华为云 ModelArts MaaS 密钥为 86 位非 `sk-` 字符串，本跑台以 `SecretRedactor` 按**精确密钥值**统一替换为 `<已隐藏>` 作为主防线，覆盖：原文、大小写 URL 百分号编码、标准/URL-safe/Basic 偏移 Base64 编码、十六进制、反转、对半/三段/12 字符滑动窗口切片、去除零宽字符/`-`/换行及大小写不敏感归一化匹配、敏感头键名及 `Authorization: Bearer/Basic` 模式，作用于 `repr`/日志/异常/错误体/HTTP 200 回显响应。
-- **仍不覆盖的形态说明**：任意自定义加密/压缩编码、JSON `\uXXXX` Unicode 转义碎片、短于 12 字符的极短片段（如首尾各 11 字符），以及 `abc...xyz` 类的有损截断掩码，不在脱敏覆盖范围内（如需防此类泄密须避免在业务代码中主动拼装输出密钥碎片）。
+- **脱敏仍不覆盖的形态清单**（需在业务代码中避免主动拼装/转换输出）：
+  1. 带空格或 `0x` 前缀的十六进制（如 `0x61 0x62 ...` 或按字节空格分隔的 hex）；
+  2. 用空格、`.`、`,` 等分隔符切分为短于 12 字符的分块碎片；
+  3. 全角字符、ROT13、HTML 实体（`&#x...;`）或 JSON `\uXXXX` Unicode 转义碎片；
+  4. 先将密钥整体转大写后再做 Base64 编码的变体；
+  5. 按 76 字符折行的 MIME Base64 编码；
+  6. 按空格拆分的 Base64 片段；
+  7. 任意自定义加密/压缩编码、短于 12 字符的极短片段（如首尾各 11 字符）以及 `abc...xyz` 类的有损截断掩码。
 
 ### 动态输出上限与 `--min-completion-tokens`
 

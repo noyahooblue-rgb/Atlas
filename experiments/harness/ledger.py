@@ -18,12 +18,23 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
-from .config import BudgetConfig, PricingConfig, ProviderPrice
+from .config import (
+    DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD,
+    DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD,
+    DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES,
+    BudgetConfig,
+    PricingConfig,
+    ProviderPrice,
+)
 
 ONE_MILLION = Decimal("1000000")
 UNKNOWN_USAGE_WARNING = "用量字段不认识"
 CONSERVATIVE_SETTLEMENT_NOTE = "按预扣保守结算"
-MAX_CRASH_REPAIR_DISCARD_BYTES = 1024 * 1024  # 1 MiB safety limit
+MAX_CRASH_REPAIR_DISCARD_BYTES = DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES
+KNOWN_LEDGER_ENTRY_TYPES = frozenset(
+    {"reserve", "settle", "release", "run_outcome", "crash_repair"}
+)
+MAX_LEDGER_COST_CNY = Decimal("1000000")  # 1e6 CNY upper-bound sanity cap
 
 if os.name == "nt":
     import msvcrt
@@ -129,18 +140,25 @@ def _extract_text(obj: Any) -> str:
 def estimate_input_tokens(
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    fixed_overhead: int = DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD,
+    per_message_overhead: int = DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD,
 ) -> int:
-    """Conservative input token estimate: CJK 1 char = 1 token, other 3 chars = 1 token."""
+    """Conservative input token estimate: CJK 1 char = 1 token, other 3 chars = 1 token,
+    plus configurable chat-template fixed and per-message overhead.
+    """
     text = _extract_text(messages)
     if tools:
         text += json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
-    if not text:
+    if not text and not messages:
         return 0
     cjk_count = sum(1 for ch in text if _is_cjk(ch))
     other_count = len(text) - cjk_count
     est_by_class = cjk_count + math.ceil(other_count / 3)
     est_flat = math.ceil(len(text) / 3)
-    return max(est_by_class, est_flat)
+    base = max(est_by_class, est_flat)
+    overhead = max(0, fixed_overhead) + len(messages) * max(0, per_message_overhead)
+    return base + overhead
 
 
 def is_peak_utc(dt: datetime) -> bool:
@@ -577,6 +595,12 @@ def repair_trailing_partial_line(
 
 
 
+def _check_nonempty_str(val: Any, field: str, etype: str) -> str | None:
+    if not isinstance(val, str) or not val.strip():
+        return f"{etype} 字段 {field} 必须是非空字符串"
+    return None
+
+
 def _check_finite_decimal(val: Any, field: str) -> str | None:
     if val is None or isinstance(val, bool):
         return f"字段 {field} 缺失或类型无效"
@@ -586,22 +610,47 @@ def _check_finite_decimal(val: Any, field: str) -> str | None:
         return f"字段 {field} 不是合法数值: {val!r}"
     if not d.is_finite():
         return f"字段 {field} 不是有限数值: {val!r}"
+    if d < Decimal("0"):
+        return f"字段 {field} 不能为负数: {val!r}"
+    if d > MAX_LEDGER_COST_CNY:
+        return f"字段 {field} 超过合理上限 ({MAX_LEDGER_COST_CNY}): {val!r}"
     return None
 
 
-def _validate_ledger_record(rec: Mapping[str, Any]) -> str | None:
-    """Validate required fields and numeric types for known ledger entry types."""
+def _validate_ledger_record(
+    rec: Mapping[str, Any],
+    *,
+    seen_reserve_ids: Mapping[str, Any] | set[str] | frozenset[str] | None = None,
+) -> str | None:
+    """Validate entry_type, required non-empty string fields, and bounded non-negative
+    Decimal amounts for ledger records.
+    """
     etype = rec.get("entry_type")
+    if not isinstance(etype, str) or etype not in KNOWN_LEDGER_ENTRY_TYPES:
+        return f"未知或无效的 entry_type: {etype!r}"
     if etype == "reserve":
-        for req in ("reservation_id", "experiment_id", "run_id", "reserved_cost_cny"):
-            if req not in rec or rec[req] is None:
-                return f"reserve 缺少必填字段 {req}"
-        return _check_finite_decimal(rec["reserved_cost_cny"], "reserved_cost_cny")
+        for req in ("reservation_id", "experiment_id", "run_id"):
+            err = _check_nonempty_str(rec.get(req), req, "reserve")
+            if err:
+                return err
+        return _check_finite_decimal(rec.get("reserved_cost_cny"), "reserved_cost_cny")
     if etype == "settle":
-        for req in ("reservation_id", "experiment_id", "actual_cost_cny"):
-            if req not in rec or rec[req] is None:
-                return f"settle 缺少必填字段 {req}"
-        err = _check_finite_decimal(rec["actual_cost_cny"], "actual_cost_cny")
+        for req in ("reservation_id", "experiment_id"):
+            err = _check_nonempty_str(rec.get(req), req, "settle")
+            if err:
+                return err
+        if "run_id" in rec and rec["run_id"] is not None:
+            err = _check_nonempty_str(rec.get("run_id"), "run_id", "settle")
+            if err:
+                return err
+        if (
+            seen_reserve_ids is not None
+            and rec["reservation_id"] not in seen_reserve_ids
+        ):
+            err = _check_nonempty_str(rec.get("run_id"), "run_id", "settle")
+            if err:
+                return f"无对应 reserve 的 {err}"
+        err = _check_finite_decimal(rec.get("actual_cost_cny"), "actual_cost_cny")
         if err:
             return err
         if rec.get("reserved_cost_cny") is not None:
@@ -609,13 +658,32 @@ def _validate_ledger_record(rec: Mapping[str, Any]) -> str | None:
         return None
     if etype == "release":
         for req in ("reservation_id", "experiment_id"):
-            if req not in rec or rec[req] is None:
-                return f"release 缺少必填字段 {req}"
+            err = _check_nonempty_str(rec.get(req), req, "release")
+            if err:
+                return err
+        if "run_id" in rec and rec["run_id"] is not None:
+            err = _check_nonempty_str(rec.get("run_id"), "run_id", "release")
+            if err:
+                return err
+        if (
+            seen_reserve_ids is not None
+            and rec["reservation_id"] not in seen_reserve_ids
+        ):
+            err = _check_nonempty_str(rec.get("run_id"), "run_id", "release")
+            if err:
+                return f"无对应 reserve 的 {err}"
+        if rec.get("actual_cost_cny") is not None:
+            err = _check_finite_decimal(rec["actual_cost_cny"], "actual_cost_cny")
+            if err:
+                return err
+        if rec.get("reserved_cost_cny") is not None:
+            return _check_finite_decimal(rec["reserved_cost_cny"], "reserved_cost_cny")
         return None
     if etype == "run_outcome":
         for req in ("experiment_id", "run_id", "status"):
-            if req not in rec or rec[req] is None:
-                return f"run_outcome 缺少必填字段 {req}"
+            err = _check_nonempty_str(rec.get(req), req, "run_outcome")
+            if err:
+                return err
         return None
     return None
 
@@ -671,6 +739,7 @@ def verify_jsonl_file(
 
     valid_lines = 0
     total_lines = 0
+    seen_reserve_ids: set[str] = set()
     if file_level_error is None:
         with open(p, "rb") as bf:
             raw_prefix = bf.read(good_len)
@@ -692,10 +761,14 @@ def verify_jsonl_file(
                 corrupted_lines.append({"line": idx, "error": "JSON line is not an object"})
                 continue
             if check_ledger_schema:
-                schema_err = _validate_ledger_record(rec)
+                schema_err = _validate_ledger_record(
+                    rec, seen_reserve_ids=seen_reserve_ids
+                )
                 if schema_err is not None:
                     corrupted_lines.append({"line": idx, "error": schema_err})
                     continue
+                if rec.get("entry_type") == "reserve":
+                    seen_reserve_ids.add(rec["reservation_id"])
             valid_lines += 1
 
     ok = (
@@ -748,6 +821,7 @@ class BudgetLedger:
             self.ledger_path,
             write_crash_record=True,
             now_utc=self._now(),
+            max_discard_bytes=self.budget.max_crash_repair_discard_bytes,
         )
 
     def _read_snapshot_unlocked(self, *, repair: bool = False) -> LedgerSnapshot:
@@ -767,7 +841,7 @@ class BudgetLedger:
                     bf.seek(0, os.SEEK_END)
                     file_size = bf.tell()
                     found = _find_trailing_unterminated_slice(
-                        bf, file_size, MAX_CRASH_REPAIR_DISCARD_BYTES
+                        bf, file_size, self.budget.max_crash_repair_discard_bytes
                     )
                     if found is None:
                         read_len = file_size
@@ -804,7 +878,7 @@ class BudgetLedger:
                     raise LedgerCorruptionError(
                         f"账本第 {idx + 1} 行非 JSON 对象，拒绝启动以防少记"
                     )
-                schema_err = _validate_ledger_record(rec)
+                schema_err = _validate_ledger_record(rec, seen_reserve_ids=reserves)
                 if schema_err is not None:
                     raise LedgerCorruptionError(
                         f"账本第 {idx + 1} 行字段无效，拒绝启动以防少记: {schema_err}"
@@ -839,37 +913,42 @@ class BudgetLedger:
             if prov and mod and param:
                 cap_exceeded_profiles.add((prov, mod, param))
 
-        for res_id, res in reserves.items():
-            exp_id = str(res["experiment_id"])
-            run_id = str(res["run_id"])
-            run_key = (exp_id, run_id)
-            if res_id in settled:
-                srec = settled[res_id]
-                cost = Decimal(str(srec.get("actual_cost_cny", "0")))
-                if srec.get("over_reservation"):
-                    over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
-                if srec.get("completion_cap_exceeded"):
-                    _record_cap_exceeded(srec, res)
-            else:
-                cost = Decimal(str(res["reserved_cost_cny"]))
-                open_res[res_id] = res
-            total_spent += cost
-            exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
-            run_spent[run_key] = run_spent.get(run_key, Decimal("0")) + cost
-
-        for res_id, srec in settled.items():
-            if res_id not in reserves:
-                exp_id = str(srec["experiment_id"])
-                run_id = str(srec["run_id"])
+        try:
+            for res_id, res in reserves.items():
+                exp_id = str(res["experiment_id"])
+                run_id = str(res["run_id"])
                 run_key = (exp_id, run_id)
-                cost = Decimal(str(srec.get("actual_cost_cny", "0")))
-                if srec.get("over_reservation"):
-                    over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
-                if srec.get("completion_cap_exceeded"):
-                    _record_cap_exceeded(srec, None)
+                if res_id in settled:
+                    srec = settled[res_id]
+                    cost = Decimal(str(srec.get("actual_cost_cny", "0")))
+                    if srec.get("over_reservation"):
+                        over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
+                    if srec.get("completion_cap_exceeded"):
+                        _record_cap_exceeded(srec, res)
+                else:
+                    cost = Decimal(str(res["reserved_cost_cny"]))
+                    open_res[res_id] = res
                 total_spent += cost
                 exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
                 run_spent[run_key] = run_spent.get(run_key, Decimal("0")) + cost
+
+            for res_id, srec in settled.items():
+                if res_id not in reserves:
+                    exp_id = str(srec["experiment_id"])
+                    run_id = str(srec["run_id"])
+                    run_key = (exp_id, run_id)
+                    cost = Decimal(str(srec.get("actual_cost_cny", "0")))
+                    if srec.get("over_reservation"):
+                        over_by_exp[exp_id] = over_by_exp.get(exp_id, 0) + 1
+                    if srec.get("completion_cap_exceeded"):
+                        _record_cap_exceeded(srec, None)
+                    total_spent += cost
+                    exp_spent[exp_id] = exp_spent.get(exp_id, Decimal("0")) + cost
+                    run_spent[run_key] = run_spent.get(run_key, Decimal("0")) + cost
+        except (KeyError, ValueError, TypeError, InvalidOperation) as exc:
+            raise LedgerCorruptionError(
+                f"账本回放失败（记录字段损坏），拒绝启动以防少记: {exc}"
+            ) from exc
 
         completed_by_exp: dict[str, int] = {}
         failed_by_exp: dict[str, int] = {}
@@ -1012,7 +1091,12 @@ class BudgetLedger:
             requested_max_completion_tokens, "requested_max_completion_tokens"
         )
         price = self.pricing.get(provider)
-        est_input = estimate_input_tokens(messages, tools=tools)
+        est_input = estimate_input_tokens(
+            messages,
+            tools=tools,
+            fixed_overhead=self.budget.input_token_fixed_overhead,
+            per_message_overhead=self.budget.input_token_per_message_overhead,
+        )
         worst_miss = max(price.miss_input_per_m, price.hit_input_per_m)
         worst_output = price.output_per_m
         input_worst_cost = (Decimal(est_input) * worst_miss) / ONE_MILLION

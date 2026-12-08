@@ -18,6 +18,9 @@ VALID_PROVIDERS = (PROVIDER_HUAWEI_MAAS, PROVIDER_DEEPSEEK)
 VALID_THINKING = ("enabled", "disabled")
 VALID_MAX_TOKENS_PARAMS = ("max_completion_tokens", "max_tokens")
 DEFAULT_ALLOWED_HTTPS_HOSTS = frozenset({"api.deepseek.com", "api.modelarts-maas.com"})
+DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES = 1024 * 1024  # 1 MiB safety limit
+DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD = 64
+DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD = 8
 
 PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     PROVIDER_HUAWEI_MAAS: {
@@ -144,6 +147,9 @@ class BudgetConfig:
     total_safety_margin: Decimal = Decimal("0.02")
     max_over_reservations_per_exp: int = 3
     cap_exceeded_tolerance: int = 0
+    max_crash_repair_discard_bytes: int = DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES
+    input_token_fixed_overhead: int = DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD
+    input_token_per_message_overhead: int = DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD
     experiment_caps_cny: dict[str, Decimal] = field(
         default_factory=lambda: dict(DEFAULT_EXPERIMENT_CAPS_CNY)
     )
@@ -167,6 +173,27 @@ class BudgetConfig:
         cap_tol = int(data.get("cap_exceeded_tolerance", 0))
         if cap_tol < 0:
             raise ConfigError("cap_exceeded_tolerance must be non-negative")
+        max_discard = int(
+            data.get(
+                "max_crash_repair_discard_bytes",
+                DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES,
+            )
+        )
+        if max_discard <= 0:
+            raise ConfigError("max_crash_repair_discard_bytes must be positive")
+        fixed_oh = int(
+            data.get("input_token_fixed_overhead", DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD)
+        )
+        if fixed_oh < 0:
+            raise ConfigError("input_token_fixed_overhead must be non-negative")
+        per_msg_oh = int(
+            data.get(
+                "input_token_per_message_overhead",
+                DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD,
+            )
+        )
+        if per_msg_oh < 0:
+            raise ConfigError("input_token_per_message_overhead must be non-negative")
         return cls(
             total_cap_cny=Decimal(str(data.get("total_cap_cny", "1070"))),
             single_run_cap_cny=Decimal(str(data.get("single_run_cap_cny", "7"))),
@@ -175,6 +202,9 @@ class BudgetConfig:
             total_safety_margin=margin,
             max_over_reservations_per_exp=max_over,
             cap_exceeded_tolerance=cap_tol,
+            max_crash_repair_discard_bytes=max_discard,
+            input_token_fixed_overhead=fixed_oh,
+            input_token_per_message_overhead=per_msg_oh,
             experiment_caps_cny=caps,
         )
 
@@ -411,6 +441,38 @@ def load_config(
         if cli_min_tokens <= 0:
             raise ConfigError("min_completion_tokens must be positive")
         budget = replace(budget, min_completion_tokens=cli_min_tokens)
+
+    if cli.get("max_crash_repair_discard_bytes") is not None:
+        val_discard = int(cli["max_crash_repair_discard_bytes"])
+        if val_discard <= 0:
+            raise ConfigError("max_crash_repair_discard_bytes must be positive")
+        budget = replace(budget, max_crash_repair_discard_bytes=val_discard)
+    elif (
+        not (isinstance(budget_raw, dict) and "max_crash_repair_discard_bytes" in budget_raw)
+        and source_env.get("DEEPSEEK_MAX_CRASH_REPAIR_DISCARD_BYTES") not in (None, "")
+    ):
+        val_discard = int(source_env["DEEPSEEK_MAX_CRASH_REPAIR_DISCARD_BYTES"])
+        if val_discard <= 0:
+            raise ConfigError("max_crash_repair_discard_bytes must be positive")
+        budget = replace(budget, max_crash_repair_discard_bytes=val_discard)
+
+    if (
+        not (isinstance(budget_raw, dict) and "input_token_fixed_overhead" in budget_raw)
+        and source_env.get("DEEPSEEK_INPUT_TOKEN_FIXED_OVERHEAD") not in (None, "")
+    ):
+        val_fixed = int(source_env["DEEPSEEK_INPUT_TOKEN_FIXED_OVERHEAD"])
+        if val_fixed < 0:
+            raise ConfigError("input_token_fixed_overhead must be non-negative")
+        budget = replace(budget, input_token_fixed_overhead=val_fixed)
+
+    if (
+        not (isinstance(budget_raw, dict) and "input_token_per_message_overhead" in budget_raw)
+        and source_env.get("DEEPSEEK_INPUT_TOKEN_PER_MESSAGE_OVERHEAD") not in (None, "")
+    ):
+        val_per_msg = int(source_env["DEEPSEEK_INPUT_TOKEN_PER_MESSAGE_OVERHEAD"])
+        if val_per_msg < 0:
+            raise ConfigError("input_token_per_message_overhead must be non-negative")
+        budget = replace(budget, input_token_per_message_overhead=val_per_msg)
 
     max_retries = int(_pick("max_retries", "DEEPSEEK_MAX_RETRIES", 3))
     retry_base_delay = float(_pick("retry_base_delay", "DEEPSEEK_RETRY_BASE_DELAY", 1.0))

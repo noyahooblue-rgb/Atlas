@@ -89,7 +89,7 @@ class TestRound7ExplicitSmallCap(unittest.TestCase):
                         "rawlog_path": str(tmp_path / "rawlog.jsonl"),
                         "budget": {
                             "total_cap_cny": "10.00",
-                            "single_run_cap_cny": "0.004002",  # affords 500 output tokens
+                            "single_run_cap_cny": "0.004146",  # affords 500 output tokens
                             "stop_ratio": "0.80",
                             "min_completion_tokens": 1024,
                             "experiment_caps_cny": {"EXP-0": "5.00"},
@@ -122,7 +122,7 @@ class TestRound7ExplicitSmallCap(unittest.TestCase):
                             "rawlog_path": str(tmp_path / "rawlog.jsonl"),
                             "budget": {
                                 "total_cap_cny": "10.00",
-                                "single_run_cap_cny": "0.016002",  # affords exactly 2000 output tokens
+                                "single_run_cap_cny": "0.016146",  # affords exactly 2000 output tokens
                                 "stop_ratio": "0.80",
                                 "min_completion_tokens": 1024,
                                 "experiment_caps_cny": {"EXP-0": "5.00"},
@@ -156,7 +156,7 @@ class TestRound7ExplicitSmallCap(unittest.TestCase):
                             "rawlog_path": str(tmp_path / "rawlog.jsonl"),
                             "budget": {
                                 "total_cap_cny": "10.00",
-                                "single_run_cap_cny": "0.004002",  # affords 500 output tokens
+                                "single_run_cap_cny": "0.004146",  # affords 500 output tokens
                                 "stop_ratio": "0.80",
                                 "min_completion_tokens": 1024,
                                 "experiment_caps_cny": {"EXP-0": "5.00"},

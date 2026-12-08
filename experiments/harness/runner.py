@@ -76,7 +76,11 @@ class ExperimentRunner:
             pricing=config.pricing,
             clock=self._clock,
         )
-        self.rawlog = RawLogger(rawlog_path=config.rawlog_path, redactor=self.redactor)
+        self.rawlog = RawLogger(
+            rawlog_path=config.rawlog_path,
+            redactor=self.redactor,
+            max_discard_bytes=config.budget.max_crash_repair_discard_bytes,
+        )
         self.retry_policy = retry_policy or RetryPolicy(
             max_consecutive_failures=config.max_retries,
             base_delay_seconds=config.retry_base_delay,

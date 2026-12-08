@@ -564,7 +564,7 @@ class TestRound4Suggestions(unittest.TestCase):
                 # Before restart, ledger only has open reserve (0.008194 CNY)
                 self.assertEqual(len(runner.ledger.snapshot().open_reservations), 1)
                 self.assertEqual(
-                    runner.ledger.snapshot().total_spent_cny, Decimal("0.008194")
+                    runner.ledger.snapshot().total_spent_cny, Decimal("0.008338")
                 )
 
                 # Restart reconciles from rawlog -> recovers 0.040200 CNY AND cap_exceeded!
@@ -603,7 +603,7 @@ class TestRound4Suggestions(unittest.TestCase):
                 runner = ExperimentRunner(cfg, MaskedSecret("s2new-key-000000000000"))
                 res = runner.run_single("EXP-0", "redir-usage", [{"role": "user", "content": "hi"}])
                 self.assertEqual(res.status, "failed")
-                expected_reserved = Decimal("0.016386")
+                expected_reserved = Decimal("0.016530")
                 self.assertEqual(res.total_cost_cny, expected_reserved)
                 self.assertEqual(
                     runner.ledger.snapshot().total_spent_cny, expected_reserved
@@ -819,7 +819,7 @@ class TestRound4Suggestions(unittest.TestCase):
                 batch = runner.run_batch("EXP-0", tasks)
                 self.assertFalse(batch.stopped_by_budget)
                 self.assertEqual([r.status for r in batch.results], ["failed", "failed", "ok"])
-                expected_total = Decimal("0.016386") * 2 + Decimal("0.000206")
+                expected_total = Decimal("0.016530") * 2 + Decimal("0.000206")
                 self.assertEqual(runner.ledger.snapshot().total_spent_cny, expected_total)
 
                 rawlog_text = (tmp_path / "rawlog.jsonl").read_text(encoding="utf-8")
