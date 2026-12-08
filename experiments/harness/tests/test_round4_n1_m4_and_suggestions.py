@@ -7,6 +7,7 @@ import hashlib
 import json
 import multiprocessing
 import tempfile
+import time
 import unittest
 import urllib.parse
 from datetime import datetime, timezone
@@ -46,24 +47,45 @@ SYNTH_KEY_WITH_SPECIAL = (
 SYNTH_SK_KEY = "sk-" + "round4-" + "".join(chr(97 + (i % 26)) for i in range(28))
 
 
-def _m4b_worker(args: tuple[str, str, int]) -> tuple[int, int]:
-    """Subprocess worker for M4-b multi-process ledger + rawlog lock contention."""
-    ledger_str, rawlog_str, worker_id = args
+def _m4b_ledger_worker(args: tuple[str, int, float]) -> int:
+    """12-process tight-loop reserve_for_request contention worker (Kiro repro)."""
+    ledger_str, worker_id, start_at = args
+    delay = start_at - time.time()
+    if delay > 0:
+        time.sleep(delay)
     budget = BudgetConfig(
-        total_cap_cny=Decimal("0.10"),
+        total_cap_cny=Decimal("0.20"),
         single_run_cap_cny=Decimal("0.05"),
         stop_ratio=Decimal("0.80"),
         min_completion_tokens=1024,
-        total_safety_margin=Decimal("0.02"),
-        experiment_caps_cny={"EXP-0": Decimal("0.10")},
+        total_safety_margin=Decimal("0"),
+        experiment_caps_cny={"EXP-0": Decimal("0.20")},
     )
     ledger = BudgetLedger(Path(ledger_str), budget, PricingConfig.default())
-    rawlog = RawLogger(Path(rawlog_str), SecretRedactor())
     reserved_ok = 0
-    rawlog_written = 0
+    for j in range(25):
+        try:
+            ledger.reserve_for_request(
+                experiment_id="EXP-0",
+                run_id=f"w{worker_id}-r{j}",
+                provider=PROVIDER_HUAWEI_MAAS,
+                messages=[{"role": "user", "content": "hi"}],
+                requested_max_completion_tokens=1024,
+            )
+            reserved_ok += 1
+        except BudgetStoppedError:
+            break
+    return reserved_ok
 
-    for j in range(3):
-        # Write ~4KB payload to rawlog concurrently to catch missing rawlog FileLock
+
+def _m4b_rawlog_worker(args: tuple[str, int]) -> int:
+    """12-process large-payload (64KB) rawlog contention worker (exceeds buffered write size)."""
+    rawlog_str, worker_id = args
+    rawlog = RawLogger(Path(rawlog_str), SecretRedactor())
+    payload_char = chr(65 + (worker_id % 26))
+    payload = payload_char * 65536
+    written = 0
+    for j in range(12):
         rawlog.append(
             {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -71,28 +93,11 @@ def _m4b_worker(args: tuple[str, str, int]) -> tuple[int, int]:
                 "run_id": f"w{worker_id}-r{j}",
                 "status": "ok",
                 "provider": PROVIDER_HUAWEI_MAAS,
-                "payload": f"worker={worker_id}-iter={j}-" + ("X" * 4096),
+                "payload": payload,
             }
         )
-        rawlog_written += 1
-
-        try:
-            res = ledger.reserve_for_request(
-                experiment_id="EXP-0",
-                run_id=f"w{worker_id}-r{j}",
-                provider=PROVIDER_HUAWEI_MAAS,
-                messages=[{"role": "user", "content": "hi"}],
-                requested_max_completion_tokens=2048,
-            )
-            reserved_ok += 1
-            ledger.settle_reservation(
-                res,
-                parse_usage({"prompt_tokens": 100, "completion_tokens": 1500}),
-            )
-        except BudgetStoppedError:
-            pass
-
-    return reserved_ok, rawlog_written
+        written += 1
+    return written
 
 
 class TestRound4N1AndM4BToE(unittest.TestCase):
@@ -164,11 +169,18 @@ class TestRound4N1AndM4BToE(unittest.TestCase):
             self.assertEqual(snap.total_spent_cny, expected_total)
             self.assertGreaterEqual(snap.total_spent_cny, settled_sum)
 
-            # Simulate trailing NUL bytes from power loss -> also quarantined cleanly
+            # Simulate trailing NUL bytes from power loss -> read-only snapshot reports, write quarantines
             with open(ledger_path, "ab") as f:
                 f.write(b"\x00\x00\x00\x00")
-            snap_after_nul = BudgetLedger(ledger_path, budget, PricingConfig.default()).snapshot()
+            after_nul_ledger = BudgetLedger(ledger_path, budget, PricingConfig.default())
+            snap_after_nul = after_nul_ledger.snapshot()
             self.assertEqual(snap_after_nul.total_spent_cny, expected_total)
+            self.assertEqual(snap_after_nul.trailing_partial_bytes, 4)
+            self.assertEqual(len(list(tmp_path.glob("ledger.jsonl.crash-*"))), 1)
+            r_nul = after_nul_ledger.reserve_for_request(
+                "EXP-0", "after-nul", PROVIDER_HUAWEI_MAAS, [{"role": "user", "content": "ok"}], 1024
+            )
+            after_nul_ledger.release_reservation(r_nul, reason="cleanup")
             self.assertEqual(len(list(tmp_path.glob("ledger.jsonl.crash-*"))), 2)
 
             # Mid-file non-dict JSON line (S5-new) MUST still raise LedgerCorruptionError
@@ -239,47 +251,54 @@ class TestRound4N1AndM4BToE(unittest.TestCase):
             self.assertEqual(audit.total_cost_cny, Decimal("0.001200"))
 
     def test_m4b_multiprocess_ledger_and_rawlog_lock_contention(self) -> None:
-        """M4-b: 8 spawned processes contending on tight budget & rawlog must never
-        overspend and must never produce interleaved/corrupted JSONL lines.
+        """M4-b (Round 5): 12 spawned processes in tight-loop reserve_for_request
+        contending on 0.20 CNY cap (0.16 stop line, 0 safety margin) must NEVER
+        overspend 0.16 CNY, and 12 processes writing 64KB rawlog lines must NEVER
+        produce interleaved/corrupted JSONL lines.
         """
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             ledger_path = tmp_path / "ledger.jsonl"
             rawlog_path = tmp_path / "rawlog.jsonl"
             ctx = multiprocessing.get_context("spawn")
-            with ctx.Pool(processes=8) as pool:
-                outcomes = pool.map(
-                    _m4b_worker,
-                    [(str(ledger_path), str(rawlog_path), i) for i in range(8)],
+            with ctx.Pool(processes=12) as pool:
+                ledger_counts = pool.map(
+                    _m4b_ledger_worker,
+                    [(str(ledger_path), i, time.time() + 0.35) for i in range(12)],
+                )
+            with ctx.Pool(processes=12) as pool:
+                rawlog_counts = pool.map(
+                    _m4b_rawlog_worker,
+                    [(str(rawlog_path), i) for i in range(12)],
                 )
 
-            total_raw_written = sum(r for _, r in outcomes)
-            self.assertEqual(total_raw_written, 24)
+            # 1. Ledger: strict stop line <= 0.16 CNY and > 0
+            budget = BudgetConfig(
+                total_cap_cny=Decimal("0.20"),
+                single_run_cap_cny=Decimal("0.05"),
+                stop_ratio=Decimal("0.80"),
+                min_completion_tokens=1024,
+                total_safety_margin=Decimal("0"),
+                experiment_caps_cny={"EXP-0": Decimal("0.20")},
+            )
+            snap = BudgetLedger(ledger_path, budget, PricingConfig.default()).snapshot()
+            self.assertLessEqual(snap.total_spent_cny, Decimal("0.16"))
+            self.assertGreater(snap.total_spent_cny, Decimal("0"))
+            self.assertEqual(len(snap.open_reservations), sum(ledger_counts))
+            self.assertEqual(snap.trailing_partial_bytes, 0)
 
-            # Every single line in rawlog.jsonl must parse cleanly as a dict
+            # 2. Rawlog: all 144 lines of 64KB payload must parse cleanly with zero corruption
+            self.assertEqual(sum(rawlog_counts), 144)
             raw_lines = [
                 line
                 for line in rawlog_path.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-            self.assertEqual(len(raw_lines), 24)
+            self.assertEqual(len(raw_lines), 144)
             for line in raw_lines:
                 obj = json.loads(line)
                 self.assertIsInstance(obj, dict)
-                self.assertEqual(len(obj["payload"]), len(obj["payload"]))
-
-            # Ledger must parse cleanly and NEVER exceed 80% stop line (0.08 CNY)
-            budget = BudgetConfig(
-                total_cap_cny=Decimal("0.10"),
-                single_run_cap_cny=Decimal("0.05"),
-                stop_ratio=Decimal("0.80"),
-                min_completion_tokens=1024,
-                total_safety_margin=Decimal("0.02"),
-                experiment_caps_cny={"EXP-0": Decimal("0.10")},
-            )
-            snap = BudgetLedger(ledger_path, budget, PricingConfig.default()).snapshot()
-            self.assertLessEqual(snap.total_spent_cny, Decimal("0.08"))
-            self.assertGreater(snap.total_spent_cny, Decimal("0"))
+                self.assertEqual(len(obj["payload"]), 65536)
 
     def test_m4c_redactor_each_defense_individually_verified(self) -> None:
         """M4-c + S3: Every individual redaction defense has its own targeted assertion

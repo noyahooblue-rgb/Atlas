@@ -215,8 +215,9 @@ def validate_base_url(
 ) -> str:
     """Validate base_url:
     - Reject embedded userinfo (username/password) unconditionally.
+    - Reject invalid or out-of-range port numbers (e.g. ``:abc``, ``:0``, ``:99999``).
     - HTTPS only by default, restricted to ``DEFAULT_ALLOWED_HTTPS_HOSTS`` unless
-      ``allow_custom_host=True``.
+      ``allow_custom_host=True`` (misconfiguration guardrail).
     - Plain HTTP to ``localhost``/``127.0.0.1``/``::1`` only when
       ``allow_insecure_local=True``.
     """
@@ -228,6 +229,13 @@ def validate_base_url(
         raise ConfigError(
             "base_url must not contain embedded userinfo (username/password)"
         )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"Invalid port in base_url {base_url!r}: {exc}") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigError(f"Port out of range (1-65535) in base_url: {port}")
+
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower().rstrip(".")
 

@@ -248,7 +248,15 @@ def _make_handler(state: FakeDSState) -> type[BaseHTTPRequestHandler]:
 
             if sc_type == "malformed_sse_200":
                 token = auth_header.replace("Bearer ", "", 1).strip()
-                raw = f"data: {{broken_sse secret={token}\n\ndata: [DONE]\n\n".encode("utf-8")
+                if "raw_sse" in sc:
+                    raw = str(sc["raw_sse"]).encode("utf-8")
+                elif "payload" in sc:
+                    raw = (
+                        f"data: {json.dumps(sc['payload'], ensure_ascii=False)}\n\n"
+                        "data: [DONE]\n\n"
+                    ).encode("utf-8")
+                else:
+                    raw = f"data: {{broken_sse secret={token}\n\ndata: [DONE]\n\n".encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))

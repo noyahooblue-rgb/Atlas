@@ -3,8 +3,9 @@
 Huawei ModelArts MaaS API keys are 86-character opaque strings that do NOT start
 with ``sk-``. SecretRedactor therefore redacts by exact secret value (raw,
 URL-encoded with upper/lowercase hex, Base64-encoded including Basic auth and
-offset-aligned variants, and split/sliding slices) in addition to standard
-Authorization Bearer/Basic header patterns.
+offset-aligned variants, hex, reversed, split/sliding slices, and separator/
+zero-width/case-normalized forms) in addition to standard Authorization
+Bearer/Basic header patterns.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ _BEARER_PATTERN = re.compile(
 )
 _SK_PATTERN = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
 _PCT_UPPER_PATTERN = re.compile(r"%[0-9A-F]{2}")
+_OBFUSCATION_GAP = r"[\u200b-\u200f\u2060\ufeff\-\r\n]*"
 
 
 class MaskedSecret:
@@ -63,12 +65,22 @@ def _lowercase_percent_hex(encoded: str) -> str:
     return _PCT_UPPER_PATTERN.sub(lambda m: m.group(0).lower(), encoded)
 
 
-def _derive_variants(secret: str) -> list[str]:
-    """Generate raw, encoded, Basic/offset Base64, and split/sliding variants."""
+def _build_normalized_pattern(val: str) -> re.Pattern[str]:
+    """Match ``val`` case-insensitively even when split by zero-width chars, ``-``, or newlines."""
+    stripped = re.sub(_OBFUSCATION_GAP, "", val)
+    if not stripped:
+        stripped = val
+    expr = _OBFUSCATION_GAP.join(re.escape(ch) for ch in stripped)
+    return re.compile(expr, re.IGNORECASE)
+
+
+def _derive_variants(secret: str) -> tuple[list[str], list[re.Pattern[str]]]:
+    """Generate exact string variants and normalized/offset regex patterns for a secret."""
     if not secret:
-        return []
+        return [], []
 
     variants: set[str] = {secret}
+    patterns: list[re.Pattern[str]] = []
 
     def _add_encodings(val: str) -> None:
         if not val:
@@ -92,19 +104,35 @@ def _derive_variants(secret: str) -> list[str]:
     _add_encodings(f":{secret}")
     _add_encodings(f"user:{secret}")
 
+    # Hex and reversed forms (Suggestion 7)
+    raw_bytes = secret.encode("utf-8")
+    hex_lower = raw_bytes.hex()
+    if len(hex_lower) >= _MIN_SPLIT_LEN:
+        variants.add(hex_lower)
+        variants.add(hex_lower.upper())
+    rev = secret[::-1]
+    if len(rev) >= _MIN_SPLIT_LEN:
+        _add_encodings(rev)
+
     # Offset-aligned Base64 inner slices (1-byte and 2-byte prefix alignment)
     # so Basic <any_user>:<secret> is caught regardless of username length.
-    raw_bytes = secret.encode("utf-8")
     if len(raw_bytes) >= 12:
-        for offset in (1, 2):
+        for offset in (0, 1, 2):
             for encoder in (base64.b64encode, base64.urlsafe_b64encode):
                 enc = encoder((b"A" * offset) + raw_bytes).decode("ascii").rstrip("=")
-                # First 4 chars mix prefix + first (3 - offset) bytes of secret.
-                # Trailing chars may mix final 1-2 bytes if not 3-byte aligned.
                 rem = (offset + len(raw_bytes)) % 3
-                inner = enc[4 : (len(enc) - 2 if rem != 0 else len(enc))]
+                start = 0 if offset == 0 else 4
+                inner = enc[start : (len(enc) - 2 if rem != 0 else len(enc))]
                 if len(inner) >= _MIN_SPLIT_LEN:
                     variants.add(inner)
+                    # Expand across contiguous Base64 token chars (excluding '=' on left so key=val keeps key=)
+                    patterns.append(
+                        re.compile(
+                            r"[A-Za-z0-9+/_-]*"
+                            + re.escape(inner)
+                            + r"[A-Za-z0-9+/=_-]*"
+                        )
+                    )
 
     # Split halves (first half / second half) when >= 8 chars each.
     mid = len(secret) // 2
@@ -125,8 +153,18 @@ def _derive_variants(secret: str) -> list[str]:
             _add_encodings(secret[start : start + 12])
         _add_encodings(secret[-12:])
 
+    # Normalized patterns (case-insensitive + zero-width / '-' / newline tolerant)
+    # for full secret, reversed secret, hex, and split halves (>= 12 chars).
+    if len(secret) >= 12:
+        patterns.append(_build_normalized_pattern(secret))
+        patterns.append(_build_normalized_pattern(rev))
+        patterns.append(re.compile(re.escape(hex_lower), re.IGNORECASE))
+        if mid >= 12 and (len(secret) - mid) >= 12:
+            patterns.append(_build_normalized_pattern(secret[:mid]))
+            patterns.append(_build_normalized_pattern(secret[mid:]))
+
     # Sort longest-first so full tokens are replaced before substrings.
-    return sorted((v for v in variants if v), key=len, reverse=True)
+    return sorted((v for v in variants if v), key=len, reverse=True), patterns
 
 
 class SecretRedactor:
@@ -135,6 +173,7 @@ class SecretRedactor:
     def __init__(self, secrets: Iterable[str | MaskedSecret] = ()) -> None:
         self._raw_secrets: list[str] = []
         self._variants: list[str] = []
+        self._patterns: list[re.Pattern[str]] = []
         for s in secrets:
             self.add_secret(s)
 
@@ -145,14 +184,18 @@ class SecretRedactor:
         if not raw or raw in self._raw_secrets:
             return
         self._raw_secrets.append(raw)
+        new_variants, new_patterns = _derive_variants(raw)
         combined: set[str] = set(self._variants)
-        combined.update(_derive_variants(raw))
+        combined.update(new_variants)
         self._variants = sorted(combined, key=len, reverse=True)
+        self._patterns.extend(new_patterns)
 
     def redact_text(self, text: str) -> str:
         if not text:
             return text
         out = text
+        for pat in self._patterns:
+            out = pat.sub(REDACTED_PLACEHOLDER, out)
         for variant in self._variants:
             if variant in out:
                 out = out.replace(variant, REDACTED_PLACEHOLDER)

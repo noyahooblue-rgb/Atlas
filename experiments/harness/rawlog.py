@@ -1,8 +1,9 @@
-"""Redacted raw JSONL logger and independent audit recalculator."""
+"""Redacted raw JSONL logger and strictly read-only independent audit recalculator."""
 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -11,10 +12,13 @@ from typing import Any, Mapping
 
 from .config import PricingConfig
 from .ledger import (
+    MAX_CRASH_REPAIR_DISCARD_BYTES,
     UNKNOWN_USAGE_WARNING,
     FileLock,
     ParsedUsage,
     _append_jsonl_fsync,
+    _find_trailing_unterminated_slice,
+    _is_complete_json_object,
     calculate_cost_cny,
     parse_usage,
     repair_trailing_partial_line,
@@ -89,7 +93,11 @@ def recalculate_from_rawlog(
     rawlog_path: str | Path,
     pricing: PricingConfig,
 ) -> AuditSummary:
-    """Independently recompute all billing totals and token stats from rawlog.jsonl."""
+    """Strictly read-only independent recalculation from rawlog.jsonl.
+
+    Never truncates or modifies the evidence file; if an unterminated trailing
+    partial line is present, it is reported in ``warnings`` and skipped in memory.
+    """
     path = Path(rawlog_path)
     total_records = 0
     billed_records = 0
@@ -107,10 +115,25 @@ def recalculate_from_rawlog(
     warnings: list[str] = []
 
     if path.exists():
-        lock_path = Path(f"{path}.lock")
-        with FileLock(lock_path):
-            repair_trailing_partial_line(path, write_crash_record=False)
-            raw_lines = path.read_text(encoding="utf-8").splitlines()
+        with open(path, "rb") as bf:
+            bf.seek(0, os.SEEK_END)
+            file_size = bf.tell()
+            found = _find_trailing_unterminated_slice(
+                bf, file_size, MAX_CRASH_REPAIR_DISCARD_BYTES
+            )
+            if found is None:
+                read_len = file_size
+            else:
+                g_len, trailing = found
+                if _is_complete_json_object(trailing):
+                    read_len = file_size
+                else:
+                    read_len = g_len
+                    warnings.append(
+                        f"rawlog 末尾存在 {len(trailing)} 字节未完成残行（只读模式未截断）"
+                    )
+            bf.seek(0)
+            raw_lines = bf.read(read_len).decode("utf-8").splitlines()
 
         for raw_line in raw_lines:
             line = raw_line.strip()

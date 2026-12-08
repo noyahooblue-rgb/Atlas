@@ -139,31 +139,50 @@ def _parse_sse_stream(raw_lines: Sequence[bytes]) -> dict[str, Any]:
             system_fingerprint = chunk["system_fingerprint"]
         if isinstance(chunk.get("usage"), Mapping):
             usage = dict(chunk["usage"])
-        for choice in chunk.get("choices") or []:
-            delta = choice.get("delta") or {}
-            if delta.get("content"):
-                content_parts.append(str(delta["content"]))
-            if delta.get("reasoning_content"):
-                reasoning_parts.append(str(delta["reasoning_content"]))
-            for tc in delta.get("tool_calls") or []:
-                idx = int(tc.get("index", 0))
-                entry = tool_calls_map.setdefault(
-                    idx,
-                    {
-                        "id": tc.get("id", ""),
-                        "type": tc.get("type", "function"),
-                        "function": {"name": "", "arguments": ""},
-                    },
-                )
-                if tc.get("id"):
-                    entry["id"] = tc["id"]
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    entry["function"]["name"] += str(fn["name"])
-                if fn.get("arguments"):
-                    entry["function"]["arguments"] += str(fn["arguments"])
-            if choice.get("finish_reason"):
-                finish_reason = choice["finish_reason"]
+
+        choices = chunk.get("choices")
+        if choices is not None:
+            if not isinstance(choices, list):
+                raise ValueError("SSE chunk 'choices' must be a list")
+            for choice in choices:
+                if not isinstance(choice, Mapping):
+                    raise ValueError("SSE choice entry must be a JSON object")
+                delta = choice.get("delta")
+                if delta is not None and not isinstance(delta, Mapping):
+                    raise ValueError("SSE choice 'delta' must be a JSON object")
+                delta = delta or {}
+                if delta.get("content"):
+                    content_parts.append(str(delta["content"]))
+                if delta.get("reasoning_content"):
+                    reasoning_parts.append(str(delta["reasoning_content"]))
+                tool_calls = delta.get("tool_calls")
+                if tool_calls is not None:
+                    if not isinstance(tool_calls, list):
+                        raise ValueError("SSE delta 'tool_calls' must be a list")
+                    for tc in tool_calls:
+                        if not isinstance(tc, Mapping):
+                            raise ValueError("SSE tool_call entry must be a JSON object")
+                        idx = int(tc.get("index", 0))
+                        entry = tool_calls_map.setdefault(
+                            idx,
+                            {
+                                "id": tc.get("id", ""),
+                                "type": tc.get("type", "function"),
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        fn = tc.get("function")
+                        if fn is not None and not isinstance(fn, Mapping):
+                            raise ValueError("SSE tool_call 'function' must be a JSON object")
+                        fn = fn or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += str(fn["arguments"])
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
 
     message: dict[str, Any] = {
         "role": "assistant",
@@ -283,7 +302,7 @@ class DSClient:
                     lines = resp.readlines()
                     try:
                         parsed = _parse_sse_stream(lines)
-                    except (json.JSONDecodeError, ValueError) as exc:
+                    except Exception as exc:
                         raw_excerpt = b"".join(lines).decode("utf-8", errors="replace")[
                             :_MALFORMED_BODY_EXCERPT_LIMIT
                         ]
@@ -301,7 +320,7 @@ class DSClient:
                         parsed = json.loads(body)
                         if not isinstance(parsed, dict):
                             raise ValueError("HTTP 200 JSON body must be an object")
-                    except (json.JSONDecodeError, ValueError) as exc:
+                    except Exception as exc:
                         redacted_excerpt = self.redactor.redact_text(
                             body[:_MALFORMED_BODY_EXCERPT_LIMIT]
                         )

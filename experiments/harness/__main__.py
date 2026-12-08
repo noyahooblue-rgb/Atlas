@@ -10,7 +10,7 @@ from typing import Any, Sequence
 
 from .config import PricingConfig, load_api_key, load_config
 from .fakeds import FakeDSServer
-from .ledger import BudgetStoppedError
+from .ledger import BudgetStoppedError, verify_jsonl_file
 from .rawlog import recalculate_from_rawlog
 from .runner import ExperimentRunner
 
@@ -89,9 +89,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     _add_common_config_args(p_bal)
     p_bal.add_argument("--experiment", default="EXP-0")
 
-    p_rec = sub.add_parser("recalc", help="Independently recalculate totals from rawlog")
+    p_rec = sub.add_parser("recalc", help="Independently recalculate totals from rawlog (read-only)")
     p_rec.add_argument("--rawlog", required=True, help="Path to rawlog.jsonl")
     p_rec.add_argument("--pricing", help="Optional path to pricing JSON")
+
+    p_ver = sub.add_parser("verify", help="Read-only integrity check for ledger/rawlog JSONL")
+    p_ver.add_argument("--ledger", required=True, help="Path to ledger.jsonl")
+    p_ver.add_argument("--rawlog", help="Optional path to rawlog.jsonl")
 
     p_fake = sub.add_parser("fakeds", help="Start local fake server on 127.0.0.1")
     p_fake.add_argument("--port", type=int, default=18080)
@@ -103,6 +107,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_fake.add_argument("--balance-cny", default="1000.00")
 
     args = parser.parse_args(argv)
+
+    if args.command == "verify":
+        out: dict[str, Any] = {"ledger": verify_jsonl_file(args.ledger)}
+        if args.rawlog:
+            out["rawlog"] = verify_jsonl_file(args.rawlog)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        statuses = [v["status"] for v in out.values()]
+        if "corrupted" in statuses:
+            return 1
+        if "warning_trailing_unterminated" in statuses:
+            return 2
+        return 0
 
     if args.command == "recalc":
         pricing = (

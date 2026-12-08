@@ -1,6 +1,6 @@
 """Decimal billing ledger, dual-provider usage parser, dynamic token cap,
 cross-platform file locking, atomic reserve/settle, conservative fallback,
-and crash-safe tail repair + recovery.
+and crash-safe seek-from-end tail repair + read-only verification.
 """
 
 from __future__ import annotations
@@ -16,13 +16,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
 from .config import BudgetConfig, PricingConfig, ProviderPrice
 
 ONE_MILLION = Decimal("1000000")
 UNKNOWN_USAGE_WARNING = "用量字段不认识"
 CONSERVATIVE_SETTLEMENT_NOTE = "按预扣保守结算"
+MAX_CRASH_REPAIR_DISCARD_BYTES = 1024 * 1024  # 1 MiB safety limit
 
 if os.name == "nt":
     import msvcrt
@@ -412,6 +413,7 @@ class LedgerSnapshot:
     cap_exceeded_experiments: frozenset[str]
     open_reservations: dict[str, dict[str, Any]]
     cap_exceeded_profiles: frozenset[tuple[str, str, str]] = frozenset()
+    trailing_partial_bytes: int = 0
 
 
 def _append_jsonl_fsync(path: Path, record: Mapping[str, Any]) -> None:
@@ -424,47 +426,129 @@ def _append_jsonl_fsync(path: Path, record: Mapping[str, Any]) -> None:
         os.fsync(f.fileno())
 
 
+def _is_complete_json_object(raw: bytes) -> bool:
+    if not raw or b"\x00" in raw:
+        return False
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(obj, dict)
+
+
+def _find_trailing_unterminated_slice(
+    f: BinaryIO,
+    file_size: int,
+    max_discard_bytes: int,
+) -> tuple[int, bytes] | None:
+    """Seek to EOF to check the last byte; only scan backward if not ``\\n``.
+
+    Returns ``None`` when the file is empty or cleanly ends with ``\\n``.
+    Otherwise returns ``(good_len, trailing_bytes)`` where ``good_len`` is the
+    byte offset immediately after the last ``\\n`` (or 0 if no ``\\n`` exists).
+    Raises ``LedgerCorruptionError`` if the trailing slice exceeds
+    ``max_discard_bytes``.
+    """
+    if file_size == 0:
+        return None
+    f.seek(file_size - 1)
+    if f.read(1) == b"\n":
+        return None
+
+    chunk_size = 65536
+    pos = file_size
+    while pos > 0:
+        step = min(chunk_size, pos)
+        new_pos = pos - step
+        f.seek(new_pos)
+        buf = f.read(step)
+        nl_idx = buf.rfind(b"\n")
+        if nl_idx != -1:
+            good_len = new_pos + nl_idx + 1
+            discard_len = file_size - good_len
+            if discard_len > max_discard_bytes:
+                raise LedgerCorruptionError(
+                    f"末尾残片大小 {discard_len} 字节超过安全上限 {max_discard_bytes} 字节，"
+                    "拒绝静默截断，请先运行 verify 并人工核查"
+                )
+            f.seek(good_len)
+            return good_len, f.read(discard_len)
+        pos = new_pos
+        if (file_size - pos) > max_discard_bytes:
+            raise LedgerCorruptionError(
+                f"末尾残片超过安全上限 {max_discard_bytes} 字节且未找到换行符，"
+                "拒绝静默截断，请先运行 verify 并人工核查"
+            )
+
+    if file_size > max_discard_bytes:
+        raise LedgerCorruptionError(
+            f"非空文件大小 {file_size} 字节超过安全上限 {max_discard_bytes} 字节且无换行符，"
+            "拒绝静默截断"
+        )
+    f.seek(0)
+    return 0, f.read(file_size)
+
+
 def repair_trailing_partial_line(
     path: Path,
     *,
     write_crash_record: bool = False,
     now_utc: datetime | None = None,
+    max_discard_bytes: int = MAX_CRASH_REPAIR_DISCARD_BYTES,
 ) -> dict[str, Any] | None:
-    """Quarantine and truncate an unterminated trailing partial line (must hold FileLock).
+    """Seek-from-end crash repair for an unterminated trailing line (must hold FileLock).
 
-    If ``path`` exists, is non-empty, and its last byte is not ``\\n`` (e.g. from a
-    mid-write crash or trailing NUL bytes):
-    1. Save the trailing bytes after the last ``\\n`` verbatim to sibling file
-       ``<path.name>.crash-<timestamp>`` with flush+fsync.
-    2. Truncate ``path`` to immediately after the last ``\\n`` (or 0 bytes if no
-       newline exists) with flush+fsync.
-    3. When ``write_crash_record=True`` (for ``ledger.jsonl``), append a structured
-       ``crash_repair`` audit entry.
+    - O(1) seek to last byte when the file already ends with ``\\n`` (never reads
+      the whole file).
+    - If the trailing bytes form a complete valid JSON object missing only ``\\n``,
+      appends ``\\n`` in place without discarding or quarantining.
+    - If the trailing bytes are invalid/incomplete AND either no ``\\n`` exists in
+      a non-empty file (would truncate to 0) OR the slice exceeds
+      ``max_discard_bytes``, raises ``LedgerCorruptionError``.
+    - Otherwise saves the trailing bytes verbatim to sibling
+      ``<path.name>.crash-<UTC>``, truncates ``path`` to ``good_len`` + fsync,
+      and (when ``write_crash_record=True``) appends a ``crash_repair`` record.
     """
     if not path.exists():
         return None
-    data = path.read_bytes()
-    if not data or data[-1:] == b"\n":
-        return None
-
-    last_nl = data.rfind(b"\n")
-    good_len = last_nl + 1 if last_nl != -1 else 0
-    discarded = data[good_len:]
-
-    ts = now_utc or datetime.now(timezone.utc)
-    ts_tag = ts.strftime("%Y%m%dT%H%M%S%fZ")
-    crash_path = path.with_name(f"{path.name}.crash-{ts_tag}")
-    suffix = 1
-    while crash_path.exists():
-        crash_path = path.with_name(f"{path.name}.crash-{ts_tag}-{suffix}")
-        suffix += 1
-
-    with open(crash_path, "wb") as cf:
-        cf.write(discarded)
-        cf.flush()
-        os.fsync(cf.fileno())
 
     with open(path, "r+b") as pf:
+        pf.seek(0, os.SEEK_END)
+        file_size = pf.tell()
+        found = _find_trailing_unterminated_slice(pf, file_size, max_discard_bytes)
+        if found is None:
+            return None
+
+        good_len, trailing = found
+        if _is_complete_json_object(trailing):
+            pf.seek(0, os.SEEK_END)
+            pf.write(b"\n")
+            pf.flush()
+            os.fsync(pf.fileno())
+            return {
+                "entry_type": "newline_repair",
+                "repaired_bytes": len(trailing),
+            }
+
+        if good_len == 0:
+            raise LedgerCorruptionError(
+                "非空账本/日志未找到任何换行符且末尾内容非合法 JSON 对象，"
+                "拒绝截断为 0 字节，请运行 verify 人工核查"
+            )
+
+        ts = now_utc or datetime.now(timezone.utc)
+        ts_tag = ts.strftime("%Y%m%dT%H%M%S%fZ")
+        crash_path = path.with_name(f"{path.name}.crash-{ts_tag}")
+        suffix = 1
+        while crash_path.exists():
+            crash_path = path.with_name(f"{path.name}.crash-{ts_tag}-{suffix}")
+            suffix += 1
+
+        with open(crash_path, "wb") as cf:
+            cf.write(trailing)
+            cf.flush()
+            os.fsync(cf.fileno())
+
         pf.truncate(good_len)
         pf.flush()
         os.fsync(pf.fileno())
@@ -472,13 +556,107 @@ def repair_trailing_partial_line(
     repair_rec = {
         "entry_type": "crash_repair",
         "timestamp_utc": ts.isoformat(),
-        "discarded_bytes": len(discarded),
-        "discarded_sha256": hashlib.sha256(discarded).hexdigest(),
+        "discarded_bytes": len(trailing),
+        "discarded_sha256": hashlib.sha256(trailing).hexdigest(),
         "crash_file": crash_path.name,
     }
     if write_crash_record:
         _append_jsonl_fsync(path, repair_rec)
     return repair_rec
+
+
+def verify_jsonl_file(
+    path: str | Path,
+    *,
+    max_discard_bytes: int = MAX_CRASH_REPAIR_DISCARD_BYTES,
+) -> dict[str, Any]:
+    """Strictly read-only integrity check for ledger.jsonl or rawlog.jsonl."""
+    p = Path(path)
+    if not p.exists():
+        return {
+            "path": str(p),
+            "exists": False,
+            "ok": True,
+            "status": "missing",
+            "total_lines": 0,
+            "valid_lines": 0,
+            "corrupted_lines": [],
+            "trailing_partial_bytes": 0,
+            "trailing_missing_newline_valid_json": False,
+        }
+
+    corrupted_lines: list[dict[str, Any]] = []
+    trailing_partial_bytes = 0
+    trailing_missing_newline_valid = False
+    file_level_error: str | None = None
+
+    with open(p, "rb") as bf:
+        bf.seek(0, os.SEEK_END)
+        file_size = bf.tell()
+        good_len = file_size
+        try:
+            found = _find_trailing_unterminated_slice(bf, file_size, max_discard_bytes)
+        except LedgerCorruptionError as exc:
+            found = None
+            file_level_error = str(exc)
+
+        if found is not None:
+            g_len, trailing = found
+            if _is_complete_json_object(trailing):
+                trailing_missing_newline_valid = True
+            elif g_len == 0:
+                file_level_error = (
+                    "非空文件未找到任何换行符且内容非合法 JSON 对象"
+                )
+            else:
+                good_len = g_len
+                trailing_partial_bytes = len(trailing)
+
+    valid_lines = 0
+    total_lines = 0
+    if file_level_error is None:
+        with open(p, "rb") as bf:
+            raw_prefix = bf.read(good_len)
+        text = raw_prefix.decode("utf-8", errors="replace")
+        for idx, raw_line in enumerate(text.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            total_lines += 1
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                corrupted_lines.append({"line": idx, "error": str(exc)})
+                continue
+            if not isinstance(rec, dict):
+                corrupted_lines.append({"line": idx, "error": "JSON line is not an object"})
+                continue
+            valid_lines += 1
+
+    ok = (
+        file_level_error is None
+        and not corrupted_lines
+        and trailing_partial_bytes == 0
+    )
+    if file_level_error is not None or corrupted_lines:
+        status = "corrupted"
+    elif trailing_partial_bytes > 0 or trailing_missing_newline_valid:
+        status = "warning_trailing_unterminated"
+    else:
+        status = "ok"
+
+    return {
+        "path": str(p),
+        "exists": True,
+        "ok": ok,
+        "status": status,
+        "total_lines": total_lines,
+        "valid_lines": valid_lines,
+        "corrupted_lines": corrupted_lines,
+        "trailing_partial_bytes": trailing_partial_bytes,
+        "trailing_missing_newline_valid_json": trailing_missing_newline_valid,
+        "error": file_level_error,
+    }
 
 
 class BudgetLedger:
@@ -507,15 +685,41 @@ class BudgetLedger:
             now_utc=self._now(),
         )
 
-    def _read_snapshot_unlocked(self) -> LedgerSnapshot:
+    def _read_snapshot_unlocked(self, *, repair: bool = False) -> LedgerSnapshot:
         reserves: dict[str, dict[str, Any]] = {}
         settled: dict[str, dict[str, Any]] = {}
         run_status: dict[tuple[str, str], str] = {}
+        trailing_partial_bytes = 0
 
         if self.ledger_path.exists():
-            self._repair_unlocked()
-            with open(self.ledger_path, "r", encoding="utf-8") as f:
-                raw_lines = f.readlines()
+            if repair:
+                self._repair_unlocked()
+                with open(self.ledger_path, "r", encoding="utf-8") as f:
+                    raw_lines = f.readlines()
+            else:
+                # Strictly read-only path: NEVER truncate or write to disk.
+                with open(self.ledger_path, "rb") as bf:
+                    bf.seek(0, os.SEEK_END)
+                    file_size = bf.tell()
+                    found = _find_trailing_unterminated_slice(
+                        bf, file_size, MAX_CRASH_REPAIR_DISCARD_BYTES
+                    )
+                    if found is None:
+                        read_len = file_size
+                    else:
+                        g_len, trailing = found
+                        if _is_complete_json_object(trailing):
+                            read_len = file_size
+                        elif g_len == 0:
+                            raise LedgerCorruptionError(
+                                "非空账本未找到任何换行符且内容非合法 JSON 对象，拒绝启动以防少记"
+                            )
+                        else:
+                            read_len = g_len
+                            trailing_partial_bytes = len(trailing)
+                    bf.seek(0)
+                    raw_bytes = bf.read(read_len)
+                raw_lines = raw_bytes.decode("utf-8").splitlines()
 
             for idx, raw_line in enumerate(raw_lines):
                 line = raw_line.strip()
@@ -611,11 +815,13 @@ class BudgetLedger:
             cap_exceeded_experiments=frozenset(cap_exceeded_exps),
             open_reservations=open_res,
             cap_exceeded_profiles=frozenset(cap_exceeded_profiles),
+            trailing_partial_bytes=trailing_partial_bytes,
         )
 
     def snapshot(self) -> LedgerSnapshot:
+        """Strictly read-only snapshot; never truncates or mutates ledger.jsonl."""
         with FileLock(self.lock_path):
-            return self._read_snapshot_unlocked()
+            return self._read_snapshot_unlocked(repair=False)
 
     def build_report(
         self, experiment_id: str, reason: str, snap: LedgerSnapshot | None = None
@@ -652,14 +858,13 @@ class BudgetLedger:
             return 0
 
         with FileLock(self.lock_path):
-            snap = self._read_snapshot_unlocked()
+            snap = self._read_snapshot_unlocked(repair=True)
             if not snap.open_reservations:
                 return 0
 
             raw_by_res: dict[str, dict[str, Any]] = {}
             with FileLock(Path(f"{rpath}.lock")):
-                repair_trailing_partial_line(rpath, write_crash_record=False)
-                with open(rpath, "r", encoding="utf-8") as f:
+                with open(rpath, "r", encoding="utf-8", errors="replace") as f:
                     for raw_line in f:
                         line = raw_line.strip()
                         if not line:
@@ -736,7 +941,7 @@ class BudgetLedger:
         input_worst_cost = (Decimal(est_input) * worst_miss) / ONE_MILLION
 
         with FileLock(self.lock_path):
-            snap = self._read_snapshot_unlocked()
+            snap = self._read_snapshot_unlocked(repair=True)
             eff_total = self.budget.effective_total_cap()
             exp_stop = self.budget.experiment_stop_line(experiment_id)
             exp_spent = snap.experiment_spent_cny.get(experiment_id, Decimal("0"))

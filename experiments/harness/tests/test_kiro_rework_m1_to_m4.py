@@ -221,19 +221,20 @@ class TestKiroReworkM1ToM4(unittest.TestCase):
             with open(ledger_path, "ab") as f:
                 f.write(partial)
 
-            # Restart: trailing partial line is quarantined & truncated, open reserve R1 counted
+            # Restart: read-only snapshot reports trailing partial bytes without mutating files
             restarted = BudgetLedger(ledger_path, budget, PricingConfig.default())
             snap = restarted.snapshot()
             self.assertEqual(snap.total_spent_cny, r1.reserved_cost_cny)
+            self.assertEqual(snap.trailing_partial_bytes, len(partial))
+            self.assertEqual(list(Path(tmp).glob("ledger.jsonl.crash-*")), [])
 
-            crash_files = list(Path(tmp).glob("ledger.jsonl.crash-*"))
-            self.assertEqual(len(crash_files), 1)
-            self.assertEqual(crash_files[0].read_bytes(), partial)
-
-            # Subsequent reserve/settle cycles succeed cleanly without wedging
+            # Subsequent write path quarantines & truncates trailing partial line cleanly
             r2 = restarted.reserve_for_request(
                 "EXP-0", "clean-r2", PROVIDER_HUAWEI_MAAS, [{"role": "user", "content": "hi"}], 1024
             )
+            crash_files = list(Path(tmp).glob("ledger.jsonl.crash-*"))
+            self.assertEqual(len(crash_files), 1)
+            self.assertEqual(crash_files[0].read_bytes(), partial)
             restarted.settle_reservation(
                 r2,
                 parse_usage({"prompt_tokens": 10, "completion_tokens": 10}),
