@@ -1,0 +1,18 @@
+{
+  "providers": {
+    "huawei_maas": {
+      "miss_input_per_m": "2.00",
+      "hit_input_per_m": "0.04",
+      "output_per_m": "8.00",
+      "peak_enabled": false,
+      "off_peak_discount": "1"
+    },
+    "deepseek": {
+      "miss_input_per_m": "2.00",
+      "hit_input_per_m": "0.20",
+      "output_per_m": "8.00",
+      "peak_enabled": true,
+      "off_peak_discount": "0.5"
+    }
+  }
+}
