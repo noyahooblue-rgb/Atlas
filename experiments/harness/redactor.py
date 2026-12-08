@@ -74,13 +74,49 @@ def _build_normalized_pattern(val: str) -> re.Pattern[str]:
     return re.compile(expr, re.IGNORECASE)
 
 
-def _derive_variants(secret: str) -> tuple[list[str], list[re.Pattern[str]]]:
+_B64_LEFT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-"
+)
+_B64_RIGHT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-"
+)
+
+
+def _redact_b64_token_containing(text: str, inner: str) -> str:
+    """O(N) linear-time replacement of any contiguous Base64 token containing ``inner``.
+
+    Left expansion excludes ``=`` so ``key=<b64>`` preserves ``key=``.
+    """
+    pos = text.find(inner)
+    if pos == -1:
+        return text
+    n = len(text)
+    inner_len = len(inner)
+    out_parts: list[str] = []
+    last_emit = 0
+    while pos != -1:
+        left = pos
+        while left > last_emit and text[left - 1] in _B64_LEFT_CHARS:
+            left -= 1
+        right = pos + inner_len
+        while right < n and text[right] in _B64_RIGHT_CHARS:
+            right += 1
+        out_parts.append(text[last_emit:left])
+        out_parts.append(REDACTED_PLACEHOLDER)
+        last_emit = right
+        pos = text.find(inner, right)
+    out_parts.append(text[last_emit:])
+    return "".join(out_parts)
+
+
+def _derive_variants(secret: str) -> tuple[list[str], list[re.Pattern[str]], list[str]]:
     """Generate exact string variants and normalized/offset regex patterns for a secret."""
     if not secret:
         return [], []
 
     variants: set[str] = {secret}
     patterns: list[re.Pattern[str]] = []
+    b64_inners: list[str] = []
 
     def _add_encodings(val: str) -> None:
         if not val:
@@ -125,14 +161,8 @@ def _derive_variants(secret: str) -> tuple[list[str], list[re.Pattern[str]]]:
                 inner = enc[start : (len(enc) - 2 if rem != 0 else len(enc))]
                 if len(inner) >= _MIN_SPLIT_LEN:
                     variants.add(inner)
-                    # Expand across contiguous Base64 token chars (excluding '=' on left so key=val keeps key=)
-                    patterns.append(
-                        re.compile(
-                            r"[A-Za-z0-9+/_-]*"
-                            + re.escape(inner)
-                            + r"[A-Za-z0-9+/=_-]*"
-                        )
-                    )
+                    if inner not in b64_inners:
+                        b64_inners.append(inner)
 
     # Split halves (first half / second half) when >= 8 chars each.
     mid = len(secret) // 2
@@ -164,7 +194,7 @@ def _derive_variants(secret: str) -> tuple[list[str], list[re.Pattern[str]]]:
             patterns.append(_build_normalized_pattern(secret[mid:]))
 
     # Sort longest-first so full tokens are replaced before substrings.
-    return sorted((v for v in variants if v), key=len, reverse=True), patterns
+    return sorted((v for v in variants if v), key=len, reverse=True), patterns, sorted(b64_inners, key=len, reverse=True)
 
 
 class SecretRedactor:
@@ -174,6 +204,7 @@ class SecretRedactor:
         self._raw_secrets: list[str] = []
         self._variants: list[str] = []
         self._patterns: list[re.Pattern[str]] = []
+        self._b64_inners: list[str] = []
         for s in secrets:
             self.add_secret(s)
 
@@ -184,16 +215,22 @@ class SecretRedactor:
         if not raw or raw in self._raw_secrets:
             return
         self._raw_secrets.append(raw)
-        new_variants, new_patterns = _derive_variants(raw)
+        new_variants, new_patterns, new_b64_inners = _derive_variants(raw)
         combined: set[str] = set(self._variants)
         combined.update(new_variants)
         self._variants = sorted(combined, key=len, reverse=True)
         self._patterns.extend(new_patterns)
+        combined_b64 = set(self._b64_inners)
+        combined_b64.update(new_b64_inners)
+        self._b64_inners = sorted(combined_b64, key=len, reverse=True)
 
     def redact_text(self, text: str) -> str:
         if not text:
             return text
         out = text
+        for inner in self._b64_inners:
+            if inner in out:
+                out = _redact_b64_token_containing(out, inner)
         for pat in self._patterns:
             out = pat.sub(REDACTED_PLACEHOLDER, out)
         for variant in self._variants:

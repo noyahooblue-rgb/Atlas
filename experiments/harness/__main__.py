@@ -109,13 +109,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "verify":
-        out: dict[str, Any] = {"ledger": verify_jsonl_file(args.ledger)}
+        out: dict[str, Any] = {
+            "ledger": verify_jsonl_file(args.ledger, check_ledger_schema=True)
+        }
         if args.rawlog:
             out["rawlog"] = verify_jsonl_file(args.rawlog)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         statuses = [v["status"] for v in out.values()]
         if "corrupted" in statuses:
             return 1
+        if "missing" in statuses:
+            return 3
         if "warning_trailing_unterminated" in statuses:
             return 2
         return 0

@@ -14,7 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
@@ -565,10 +565,55 @@ def repair_trailing_partial_line(
     return repair_rec
 
 
+
+def _check_finite_decimal(val: Any, field: str) -> str | None:
+    if val is None or isinstance(val, bool):
+        return f"字段 {field} 缺失或类型无效"
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError, TypeError):
+        return f"字段 {field} 不是合法数值: {val!r}"
+    if not d.is_finite():
+        return f"字段 {field} 不是有限数值: {val!r}"
+    return None
+
+
+def _validate_ledger_record(rec: Mapping[str, Any]) -> str | None:
+    """Validate required fields and numeric types for known ledger entry types."""
+    etype = rec.get("entry_type")
+    if etype == "reserve":
+        for req in ("reservation_id", "experiment_id", "run_id", "reserved_cost_cny"):
+            if req not in rec or rec[req] is None:
+                return f"reserve 缺少必填字段 {req}"
+        return _check_finite_decimal(rec["reserved_cost_cny"], "reserved_cost_cny")
+    if etype == "settle":
+        for req in ("reservation_id", "experiment_id", "actual_cost_cny"):
+            if req not in rec or rec[req] is None:
+                return f"settle 缺少必填字段 {req}"
+        err = _check_finite_decimal(rec["actual_cost_cny"], "actual_cost_cny")
+        if err:
+            return err
+        if rec.get("reserved_cost_cny") is not None:
+            return _check_finite_decimal(rec["reserved_cost_cny"], "reserved_cost_cny")
+        return None
+    if etype == "release":
+        for req in ("reservation_id", "experiment_id"):
+            if req not in rec or rec[req] is None:
+                return f"release 缺少必填字段 {req}"
+        return None
+    if etype == "run_outcome":
+        for req in ("experiment_id", "run_id", "status"):
+            if req not in rec or rec[req] is None:
+                return f"run_outcome 缺少必填字段 {req}"
+        return None
+    return None
+
+
 def verify_jsonl_file(
     path: str | Path,
     *,
     max_discard_bytes: int = MAX_CRASH_REPAIR_DISCARD_BYTES,
+    check_ledger_schema: bool = False,
 ) -> dict[str, Any]:
     """Strictly read-only integrity check for ledger.jsonl or rawlog.jsonl."""
     p = Path(path)
@@ -576,13 +621,14 @@ def verify_jsonl_file(
         return {
             "path": str(p),
             "exists": False,
-            "ok": True,
+            "ok": False,
             "status": "missing",
             "total_lines": 0,
             "valid_lines": 0,
             "corrupted_lines": [],
             "trailing_partial_bytes": 0,
             "trailing_missing_newline_valid_json": False,
+            "error": "文件不存在，请检查路径是否正确",
         }
 
     corrupted_lines: list[dict[str, Any]] = []
@@ -617,12 +663,15 @@ def verify_jsonl_file(
     if file_level_error is None:
         with open(p, "rb") as bf:
             raw_prefix = bf.read(good_len)
-        text = raw_prefix.decode("utf-8", errors="replace")
-        for idx, raw_line in enumerate(text.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
+        for idx, raw_line_bytes in enumerate(raw_prefix.split(b"\n"), start=1):
+            if not raw_line_bytes.strip():
                 continue
             total_lines += 1
+            try:
+                line = raw_line_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                corrupted_lines.append({"line": idx, "error": f"UTF-8 decode error: {exc}"})
+                continue
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError as exc:
@@ -631,6 +680,11 @@ def verify_jsonl_file(
             if not isinstance(rec, dict):
                 corrupted_lines.append({"line": idx, "error": "JSON line is not an object"})
                 continue
+            if check_ledger_schema:
+                schema_err = _validate_ledger_record(rec)
+                if schema_err is not None:
+                    corrupted_lines.append({"line": idx, "error": schema_err})
+                    continue
             valid_lines += 1
 
     ok = (
@@ -694,8 +748,8 @@ class BudgetLedger:
         if self.ledger_path.exists():
             if repair:
                 self._repair_unlocked()
-                with open(self.ledger_path, "r", encoding="utf-8") as f:
-                    raw_lines = f.readlines()
+                with open(self.ledger_path, "rb") as bf:
+                    raw_bytes = bf.read()
             else:
                 # Strictly read-only path: NEVER truncate or write to disk.
                 with open(self.ledger_path, "rb") as bf:
@@ -719,12 +773,16 @@ class BudgetLedger:
                             trailing_partial_bytes = len(trailing)
                     bf.seek(0)
                     raw_bytes = bf.read(read_len)
-                raw_lines = raw_bytes.decode("utf-8").splitlines()
 
-            for idx, raw_line in enumerate(raw_lines):
-                line = raw_line.strip()
-                if not line:
+            for idx, raw_line_bytes in enumerate(raw_bytes.split(b"\n")):
+                if not raw_line_bytes.strip():
                     continue
+                try:
+                    line = raw_line_bytes.decode("utf-8").strip()
+                except UnicodeDecodeError as exc:
+                    raise LedgerCorruptionError(
+                        f"账本第 {idx + 1} 行 UTF-8 解码失败，拒绝启动以防少记: {exc}"
+                    ) from exc
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError as exc:
@@ -734,6 +792,11 @@ class BudgetLedger:
                 if not isinstance(rec, dict):
                     raise LedgerCorruptionError(
                         f"账本第 {idx + 1} 行非 JSON 对象，拒绝启动以防少记"
+                    )
+                schema_err = _validate_ledger_record(rec)
+                if schema_err is not None:
+                    raise LedgerCorruptionError(
+                        f"账本第 {idx + 1} 行字段无效，拒绝启动以防少记: {schema_err}"
                     )
                 etype = rec.get("entry_type")
                 if etype == "reserve":

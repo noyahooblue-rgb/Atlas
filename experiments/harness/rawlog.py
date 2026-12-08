@@ -133,12 +133,12 @@ def recalculate_from_rawlog(
                         f"rawlog 末尾存在 {len(trailing)} 字节未完成残行（只读模式未截断）"
                     )
             bf.seek(0)
-            raw_lines = bf.read(read_len).decode("utf-8").splitlines()
+            raw_line_chunks = bf.read(read_len).split(b"\n")
 
-        for raw_line in raw_lines:
-            line = raw_line.strip()
-            if not line:
+        for raw_line_bytes in raw_line_chunks:
+            if not raw_line_bytes.strip():
                 continue
+            line = raw_line_bytes.decode("utf-8").strip()
             rec = json.loads(line)
             total_records += 1
             exp_id = str(rec.get("experiment_id", ""))
