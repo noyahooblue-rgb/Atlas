@@ -215,10 +215,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             cli_args=_extract_cli_overrides(args),
             config_file=args.config,
         )
-    except (ConfigError, ValueError) as exc:
+        api_key = load_api_key()
+    except (ConfigError, ValueError, OSError) as exc:
         print(f"配置参数错误: {exc}", file=sys.stderr)
         return 2
-    api_key = load_api_key()
     runner = ExperimentRunner(config=cfg, api_key=api_key)
 
     if args.command == "balance":
@@ -233,28 +233,45 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "run":
         if args.batch_jsonl:
-            tasks = [
-                json.loads(line)
-                for line in Path(args.batch_jsonl).read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
             try:
-                for idx, task in enumerate(tasks, start=1):
+                raw_lines = Path(args.batch_jsonl).read_text(encoding="utf-8").splitlines()
+                tasks: list[dict[str, Any]] = []
+                for line_no, raw_line in enumerate(raw_lines, start=1):
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        task = json.loads(raw_line)
+                    except json.JSONDecodeError as exc:
+                        raise ConfigError(
+                            f"批量 JSONL 第 {line_no} 行 JSON 格式错误: {exc}"
+                        ) from exc
                     if not isinstance(task, dict):
-                        raise ValueError(f"批量 JSONL 第 {idx} 行必须是 JSON 对象")
+                        raise ConfigError(f"批量 JSONL 第 {line_no} 行必须是 JSON 对象")
                     for tok_field in ("max_completion_tokens", "min_completion_tokens"):
                         if tok_field in task and task[tok_field] is not None:
                             validate_positive_int_tokens(
-                                task[tok_field], f"批量 JSONL 第 {idx} 行 {tok_field}"
+                                task[tok_field], f"批量 JSONL 第 {line_no} 行 {tok_field}"
                             )
+                    tasks.append(task)
+            except (ConfigError, ValueError, OSError) as exc:
+                print(f"参数校验失败: {exc}", file=sys.stderr)
+                return 2
+
+            try:
                 batch = runner.run_batch(
                     experiment_id=args.experiment,
                     tasks=tasks,
                     check_balance=not args.skip_balance_check,
                 )
-            except (ConfigError, ValueError) as exc:
-                print(f"参数校验失败: {exc}", file=sys.stderr)
-                return 2
+            except Exception as exc:
+                err_msg = runner.redactor.redact_exception(exc)
+                print(f"批量运行中途出错: {err_msg}", file=sys.stderr)
+                report = runner.ledger.build_report(
+                    args.experiment,
+                    reason=f"批量运行中途出错: {type(exc).__name__}",
+                )
+                print(report.format_text())
+                return 1
             if batch.balance_check:
                 print(batch.balance_check.message)
             if batch.budget_report:

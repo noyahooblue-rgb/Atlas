@@ -49,6 +49,32 @@ DEFAULT_EXPERIMENT_CAPS_CNY: dict[str, Decimal] = {
 class ConfigError(ValueError):
     """Raised when configuration is invalid or violates security policy."""
 
+def _parse_positive_int_config(value: Any, field_name: str) -> int:
+    """Strictly parse a positive integer config value; reject bool, null, float, and <= 0."""
+    if value is None:
+        raise ConfigError(f"{field_name} must be a positive integer, not null")
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a positive integer, not bool")
+    if isinstance(value, float):
+        raise ConfigError(f"{field_name} must be a positive integer, not float")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        try:
+            parsed = int(stripped)
+        except ValueError as exc:
+            raise ConfigError(
+                f"{field_name} must be a positive integer, got {value!r}"
+            ) from exc
+    else:
+        raise ConfigError(
+            f"{field_name} must be a positive integer, got {type(value).__name__}"
+        )
+    if parsed <= 0:
+        raise ConfigError(f"{field_name} must be positive")
+    return parsed
+
 
 def default_max_tokens_param_for_url(base_url: str) -> str:
     """Auto-select output cap parameter name by base_url host (trailing dot stripped)."""
@@ -164,12 +190,12 @@ class BudgetConfig:
         max_over = int(data.get("max_over_reservations_per_exp", 3))
         if max_over <= 0:
             raise ConfigError("max_over_reservations_per_exp must be positive")
-        min_tok_raw = data.get("min_completion_tokens", 1024)
-        if isinstance(min_tok_raw, bool):
-            raise ConfigError("min_completion_tokens must be a positive integer, not bool")
-        min_tok = int(min_tok_raw)
-        if min_tok <= 0:
-            raise ConfigError("min_completion_tokens must be positive")
+        if "min_completion_tokens" in data:
+            min_tok = _parse_positive_int_config(
+                data["min_completion_tokens"], "min_completion_tokens"
+            )
+        else:
+            min_tok = 1024
         cap_tol = int(data.get("cap_exceeded_tolerance", 0))
         if cap_tol < 0:
             raise ConfigError("cap_exceeded_tolerance must be non-negative")
@@ -376,16 +402,20 @@ def load_config(
     else:
         thinking = None
 
+    if (
+        cli.get("max_completion_tokens") is None
+        and "max_completion_tokens" in file_cfg
+        and file_cfg["max_completion_tokens"] is None
+    ):
+        raise ConfigError("max_completion_tokens must be a positive integer, not null")
     max_comp_raw = _pick(
         "max_completion_tokens",
         "DEEPSEEK_MAX_COMPLETION_TOKENS",
         defaults["max_completion_tokens"],
     )
-    if isinstance(max_comp_raw, bool):
-        raise ConfigError("max_completion_tokens must be a positive integer, not bool")
-    max_completion_tokens = int(max_comp_raw)
-    if max_completion_tokens <= 0:
-        raise ConfigError("max_completion_tokens must be positive")
+    max_completion_tokens = _parse_positive_int_config(
+        max_comp_raw, "max_completion_tokens"
+    )
 
     allow_insecure_local = _parse_bool(
         _pick("allow_insecure_local", "DEEPSEEK_ALLOW_INSECURE_LOCAL", False)
@@ -437,9 +467,9 @@ def load_config(
         budget = BudgetConfig()
 
     if cli.get("min_completion_tokens") is not None:
-        cli_min_tokens = int(cli["min_completion_tokens"])
-        if cli_min_tokens <= 0:
-            raise ConfigError("min_completion_tokens must be positive")
+        cli_min_tokens = _parse_positive_int_config(
+            cli["min_completion_tokens"], "min_completion_tokens"
+        )
         budget = replace(budget, min_completion_tokens=cli_min_tokens)
 
     if cli.get("max_crash_repair_discard_bytes") is not None:

@@ -44,7 +44,7 @@ python -m experiments.harness run `
   --run-id EXP-0-001 `
   --prompt "请用一句话回复 OK"
 
-# C. 批量运行（输入 JSONL，每行 {"run_id": "...", "messages": [...]}）
+# C. 批量运行（整份 JSONL 先校验后执行；每行 {"run_id": "...", "messages": [...]}，可选按任务覆盖 max_completion_tokens / min_completion_tokens）
 python -m experiments.harness run `
   --config experiments\harness\config.huawei_maas.sample.json `
   --experiment EXP-2 `
@@ -67,7 +67,7 @@ python -m experiments.harness verify `
 | --- | --- | --- | --- |
 | `0` | 账本与日志完整无损 | 正常完成 | 重算成功且无差额 |
 | `1` | 存在坏行、字段违规、UTF-8 损坏、无换行非 JSON 或末尾残片超阈值 | 单次运行失败（`status=failed`） | `rawlog.jsonl` 存在坏行/非法 UTF-8（报错含行号，无 traceback） |
-| `2` | 末尾存在未换行残行（只读未修改） | — | 重算完成但与账面费用存在差额 |
+| `2` | 末尾存在未换行残行（只读未修改） | 配置/参数校验失败、缺密钥或批量 JSONL 格式/字段错误（整份批量先校验，未发请求不花钱） | 重算完成但与账面费用存在差额 |
 | `3` | **目标文件不存在（`status=missing`）** | **触发预算停止（打印预算停止报告）** | — |
 
 > **脚本集成提醒**：`verify` 的退出码 `3` 表示**文件不存在**，而 `run` / `balance` 的退出码 `3` 表示**预算停止**；自动化脚本务必按子命令分别判断退出码语义。
@@ -132,5 +132,5 @@ python -m experiments.harness run `
 ### 动态输出上限与 `--min-completion-tokens`
 
 - `budget.min_completion_tokens`（默认 `1024`）仅在**剩余预算把请求上限压低**（`max_affordable < requested_max_completion_tokens`）且压低后低于该阈值时触发预算停止；调用方在预算充足时显式传入更小上限（例如 `--max-completion-tokens 16` 做近零成本连通性探测）会按原样发出，不被 `1024` 下限拦截。
-- 可通过 CLI 参数 `--min-completion-tokens <N>` 覆盖配置文件中的 `budget.min_completion_tokens`。
+- 可通过 CLI 参数 `--min-completion-tokens <N>` 覆盖配置文件中的 `budget.min_completion_tokens`，也可在 `--batch-jsonl` 单条任务中传 `"min_completion_tokens": <N>` 实现按任务覆盖。
 - **显式小上限与 `cap_exceeded_tolerance=0` 封禁风险说明**：为保证正式实验零容忍不超限，`budget.cap_exceeded_tolerance` 默认保持 `0`。但在使用极小显式上限（如 `--max-completion-tokens 16`）做连通性探测时，部分服务端可能因额外结束符多返回 1 个令牌（如 `completion_tokens=17 > 16`），在容差为 `0` 时会触发 `completion_cap_exceeded` 并在当前账本中全局封禁该 `(provider, model, max_tokens_param)` 组合。**建议**：正式实验维持默认 `cap_exceeded_tolerance=0`；做小上限探测时，请改用独立探测账本（`--ledger probe_ledger.jsonl`）并适当放宽探测上限（如 `>= 32`），或在专用探测配置中设置 `budget.cap_exceeded_tolerance: 2`。

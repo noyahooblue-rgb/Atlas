@@ -1,4 +1,4 @@
-"""Tests for v0.1.2 hardening (Items 1-9 from 7ug4a9sw / Kiro 4gz7ss2m & 8daykkzt)."""
+"""Tests for v0.1.2 hardening (Items 1-10 from 7ug4a9sw / Kiro 4gz7ss2m & 8daykkzt)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from experiments.harness.config import (
     BudgetConfig,
     ConfigError,
     PricingConfig,
+    load_api_key,
     load_config,
 )
 from experiments.harness.fakeds import FakeDSServer
@@ -753,6 +754,374 @@ class TestV012Hardening(unittest.TestCase):
             self.assertNotEqual(rc, 3)
             self.assertEqual(rc, 2)
             self.assertIn("min_completion_tokens", err_buf.getvalue())
+
+    # ------------------------------------------------------------------
+    # Item 10 (Event #343 / Kiro 8daykkzt Round 8 Suggestions 1-7):
+    # 10a: run_batch outside pre-validation try; mid-batch error prints budget report
+    #      with spent CNY and does NOT say "参数校验失败".
+    # 10b: batch pre-validation rejects line 2 without spending on line 1 (empty ledger).
+    # 10c: per-task min_completion_tokens override truly takes effect in run_batch.
+    # 10d: config file min/max_completion_tokens reject bool, <=0, null, float (no truncation).
+    # 10e: missing DEEPSEEK_API_KEY and bad JSON line in batch exit 2 with no traceback.
+    # ------------------------------------------------------------------
+    def test_v012_item10a_mid_batch_error_prints_budget_report_not_validation_error(self) -> None:
+        """10a: Line 1 succeeds & spends CNY; line 2 has invalid messages shape ->
+        CLI exits 1, stderr/stdout must NOT say '参数校验失败', and stdout prints
+        budget report showing exact non-zero spent CNY."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger_path = tmp_path / "ledger.jsonl"
+            rawlog_path = tmp_path / "rawlog.jsonl"
+            batch_file = tmp_path / "batch_bad_msg.jsonl"
+            batch_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "run_id": "ok-line-1",
+                                "messages": [{"role": "user", "content": "ping"}],
+                                "max_completion_tokens": 16,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "run_id": "bad-msg-line-2",
+                                "messages": "not-a-list-shape",
+                                "max_completion_tokens": 16,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            scenario = {
+                "type": "normal_huawei",
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            }
+            with FakeDSServer(scenarios=[scenario], loop=True) as srv:
+                cfg_file = tmp_path / "cfg.json"
+                cfg_file.write_text(
+                    json.dumps(
+                        {
+                            "provider": PROVIDER_HUAWEI_MAAS,
+                            "base_url": srv.base_url,
+                            "allow_insecure_local": True,
+                            "ledger_path": str(ledger_path),
+                            "rawlog_path": str(rawlog_path),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"DEEPSEEK_API_KEY": _synth_key_with_urlsafe_b64_diff()},
+                        clear=False,
+                    ),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = cli_main.main(
+                        [
+                            "run",
+                            "--config",
+                            str(cfg_file),
+                            "--experiment",
+                            "EXP-0",
+                            "--batch-jsonl",
+                            str(batch_file),
+                            "--skip-balance-check",
+                        ]
+                    )
+
+                stdout_text = out_buf.getvalue()
+                stderr_text = err_buf.getvalue()
+                self.assertEqual(rc, 1)
+                self.assertNotIn("参数校验失败", stdout_text)
+                self.assertNotIn("参数校验失败", stderr_text)
+                self.assertIn("批量运行中途出错", stderr_text)
+                self.assertIn("预算停止报告", stdout_text)
+                # Line 1 actually ran and spent > 0 CNY
+                self.assertEqual(len(srv.state.recorded_requests), 1)
+                snap = BudgetLedger(
+                    ledger_path, BudgetConfig(), PricingConfig.default()
+                ).snapshot()
+                self.assertGreater(snap.total_spent_cny, Decimal("0"))
+                self.assertIn(f"实验已花: {snap.experiment_spent_cny['EXP-0']} CNY", stdout_text)
+                self.assertIn(f"总计已花: {snap.total_spent_cny} CNY", stdout_text)
+
+    def test_v012_item10b_batch_prevalidation_rejects_line2_without_spending(self) -> None:
+        """10b: When line 1 is valid and line 2 has invalid max_completion_tokens,
+        pre-validation rejects the whole batch BEFORE sending line 1; ledger stays empty."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger_path = tmp_path / "ledger.jsonl"
+            rawlog_path = tmp_path / "rawlog.jsonl"
+            batch_file = tmp_path / "batch_line2_invalid.jsonl"
+            batch_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "run_id": "valid-line-1",
+                                "messages": [{"role": "user", "content": "ping"}],
+                                "max_completion_tokens": 16,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "run_id": "invalid-line-2",
+                                "messages": [{"role": "user", "content": "ping"}],
+                                "max_completion_tokens": -5,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with FakeDSServer(scenarios=["huawei_smoke_receipt"], loop=True) as srv:
+                cfg_file = tmp_path / "cfg.json"
+                cfg_file.write_text(
+                    json.dumps(
+                        {
+                            "provider": PROVIDER_HUAWEI_MAAS,
+                            "base_url": srv.base_url,
+                            "allow_insecure_local": True,
+                            "ledger_path": str(ledger_path),
+                            "rawlog_path": str(rawlog_path),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"DEEPSEEK_API_KEY": _synth_key_with_urlsafe_b64_diff()},
+                        clear=False,
+                    ),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = cli_main.main(
+                        [
+                            "run",
+                            "--config",
+                            str(cfg_file),
+                            "--experiment",
+                            "EXP-0",
+                            "--batch-jsonl",
+                            str(batch_file),
+                            "--skip-balance-check",
+                        ]
+                    )
+
+                self.assertEqual(rc, 2)
+                self.assertIn("参数校验失败", err_buf.getvalue())
+                self.assertEqual(len(srv.state.recorded_requests), 0)
+                self.assertFalse(ledger_path.exists())
+                self.assertEqual(
+                    BudgetLedger(
+                        ledger_path, BudgetConfig(), PricingConfig.default()
+                    ).snapshot().total_spent_cny,
+                    Decimal("0"),
+                )
+
+    def test_v012_item10c_per_task_min_completion_tokens_override_in_batch(self) -> None:
+        """10c: Per-task min_completion_tokens in run_batch genuinely overrides
+        budget.min_completion_tokens (1024) for that task."""
+        scenario = {
+            "type": "normal_huawei",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        }
+        with FakeDSServer(scenarios=[scenario], loop=True) as srv, tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Budget affords 500 output tokens (500 * 8 / 1M = 0.004 CNY), < default min 1024
+            def _make_cfg(tag: str) -> Path:
+                p = tmp_path / f"cfg_{tag}.json"
+                p.write_text(
+                    json.dumps(
+                        {
+                            "provider": PROVIDER_HUAWEI_MAAS,
+                            "base_url": srv.base_url,
+                            "allow_insecure_local": True,
+                            "ledger_path": str(tmp_path / f"ledger_{tag}.jsonl"),
+                            "rawlog_path": str(tmp_path / f"rawlog_{tag}.jsonl"),
+                            "budget": {
+                                "total_cap_cny": "100",
+                                "total_safety_margin": "0",
+                                "single_run_cap_cny": "10",
+                                "stop_ratio": "1.0",
+                                "min_completion_tokens": 1024,
+                                "input_token_fixed_overhead": 0,
+                                "input_token_per_message_overhead": 0,
+                                "experiment_caps_cny": {"EXP-0": "0.004000"},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return p
+
+            # Case 1: task overrides min_completion_tokens=256 -> 500 >= 256 -> SENDS with 500
+            cfg_ok = load_config(config_file=_make_cfg("ok"), env={})
+            runner_ok = ExperimentRunner(cfg_ok, MaskedSecret(_synth_key_with_urlsafe_b64_diff()))
+            batch_ok = runner_ok.run_batch(
+                "EXP-0",
+                [
+                    {
+                        "run_id": "t-override-256",
+                        "messages": [],
+                        "max_completion_tokens": 4096,
+                        "min_completion_tokens": 256,
+                    }
+                ],
+                check_balance=False,
+            )
+            self.assertFalse(batch_ok.stopped_by_budget)
+            self.assertEqual(len(batch_ok.results), 1)
+            self.assertEqual(batch_ok.results[0].effective_max_completion_tokens, 500)
+
+            # Case 2: task overrides min_completion_tokens=600 -> 500 < 600 -> STOPS
+            cfg_stop = load_config(config_file=_make_cfg("stop"), env={})
+            runner_stop = ExperimentRunner(cfg_stop, MaskedSecret(_synth_key_with_urlsafe_b64_diff()))
+            batch_stop = runner_stop.run_batch(
+                "EXP-0",
+                [
+                    {
+                        "run_id": "t-override-600",
+                        "messages": [],
+                        "max_completion_tokens": 4096,
+                        "min_completion_tokens": 600,
+                    }
+                ],
+                check_balance=False,
+            )
+            self.assertTrue(batch_stop.stopped_by_budget)
+            self.assertEqual(len(batch_stop.results), 0)
+
+    def test_v012_item10d_config_file_tokens_reject_bool_nonpos_null_float(self) -> None:
+        """10d: Config file max_completion_tokens & budget.min_completion_tokens
+        must raise ConfigError for bool, <=0, null, and float (no silent truncation)."""
+        bad_values: list[tuple[str, object]] = [
+            ("bool_true", True),
+            ("bool_false", False),
+            ("zero", 0),
+            ("neg5", -5),
+            ("null", None),
+            ("float_frac", 16.5),
+            ("float_whole", 16.0),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for label, bad_val in bad_values:
+                # 1. Top-level max_completion_tokens in config file
+                with self.subTest(field="max_completion_tokens", case=label):
+                    cfg_file = tmp_path / f"max_{label}.json"
+                    cfg_file.write_text(
+                        json.dumps({"max_completion_tokens": bad_val}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(config_file=cfg_file, env={})
+
+                # 2. budget.min_completion_tokens in config file
+                with self.subTest(field="min_completion_tokens", case=label):
+                    cfg_file = tmp_path / f"min_{label}.json"
+                    cfg_file.write_text(
+                        json.dumps({"budget": {"min_completion_tokens": bad_val}}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ConfigError):
+                        load_config(config_file=cfg_file, env={})
+
+    def test_v012_item10e_missing_api_key_and_bad_batch_json_exit_2_no_traceback(self) -> None:
+        """10e: Missing DEEPSEEK_API_KEY and malformed JSON line in --batch-jsonl
+        must fail cleanly with ConfigError / exit code 2 and zero traceback."""
+        # 1. Missing API key
+        with self.assertRaises(ConfigError):
+            load_api_key(env={})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = tmp_path / "cfg.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "provider": PROVIDER_HUAWEI_MAAS,
+                        "ledger_path": str(tmp_path / "ledger.jsonl"),
+                        "rawlog_path": str(tmp_path / "rawlog.jsonl"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_without_key = {k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"}
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                patch.dict(os.environ, env_without_key, clear=True),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = cli_main.main(
+                    [
+                        "run",
+                        "--config",
+                        str(cfg_file),
+                        "--experiment",
+                        "EXP-0",
+                        "--prompt",
+                        "ping",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("DEEPSEEK_API_KEY", err_buf.getvalue())
+            self.assertNotIn("Traceback", err_buf.getvalue())
+            self.assertNotIn("Traceback", out_buf.getvalue())
+
+            # 2. Bad JSON line in --batch-jsonl
+            bad_batch = tmp_path / "bad_json.jsonl"
+            bad_batch.write_text(
+                json.dumps(
+                    {"run_id": "ok-1", "messages": [{"role": "user", "content": "hi"}]}
+                )
+                + "\n{broken-json-line\n",
+                encoding="utf-8",
+            )
+            out_buf2 = io.StringIO()
+            err_buf2 = io.StringIO()
+            with (
+                patch.dict(
+                    os.environ,
+                    {"DEEPSEEK_API_KEY": _synth_key_with_urlsafe_b64_diff()},
+                    clear=False,
+                ),
+                redirect_stdout(out_buf2),
+                redirect_stderr(err_buf2),
+            ):
+                rc2 = cli_main.main(
+                    [
+                        "run",
+                        "--config",
+                        str(cfg_file),
+                        "--experiment",
+                        "EXP-0",
+                        "--batch-jsonl",
+                        str(bad_batch),
+                        "--skip-balance-check",
+                    ]
+                )
+            self.assertEqual(rc2, 2)
+            self.assertIn("第 2 行", err_buf2.getvalue())
+            self.assertIn("JSON", err_buf2.getvalue())
+            self.assertNotIn("Traceback", err_buf2.getvalue())
+            self.assertNotIn("Traceback", out_buf2.getvalue())
+            self.assertFalse((tmp_path / "ledger.jsonl").exists())
 
 if __name__ == "__main__":
     unittest.main()

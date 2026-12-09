@@ -1081,6 +1081,7 @@ class BudgetLedger:
         tools: Sequence[Mapping[str, Any]] | None = None,
         model: str = "",
         max_tokens_param: str = "",
+        min_completion_tokens: int | None = None,
     ) -> Reservation:
         """Atomically check 3-tier budget caps (with 2% total safety margin,
         experiment & global profile output-cap-violation stop, and over-reservation
@@ -1089,6 +1090,11 @@ class BudgetLedger:
         """
         requested_max_completion_tokens = validate_positive_int_tokens(
             requested_max_completion_tokens, "requested_max_completion_tokens"
+        )
+        effective_min_tokens = (
+            validate_positive_int_tokens(min_completion_tokens, "min_completion_tokens")
+            if min_completion_tokens is not None
+            else self.budget.min_completion_tokens
         )
         price = self.pricing.get(provider)
         est_input = estimate_input_tokens(
@@ -1168,13 +1174,13 @@ class BudgetLedger:
             effective_max = min(requested_max_completion_tokens, max_affordable)
             if (
                 max_affordable < requested_max_completion_tokens
-                and effective_max < self.budget.min_completion_tokens
+                and effective_max < effective_min_tokens
             ):
                 raise BudgetStoppedError(
                     self.build_report(
                         experiment_id,
                         f"预算停止：动态下调后 max_completion_tokens={effective_max} "
-                        f"小于最小阈值 {self.budget.min_completion_tokens}",
+                        f"小于最小阈值 {effective_min_tokens}",
                         snap,
                     )
                 )
