@@ -1,4 +1,4 @@
-"""Tests for v0.1.2 hardening (Items 1-8 from 7ug4a9sw / Kiro 4gz7ss2m)."""
+"""Tests for v0.1.2 hardening (Items 1-9 from 7ug4a9sw / Kiro 4gz7ss2m & 8daykkzt)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from experiments.harness.ledger import (
     MAX_CRASH_REPAIR_DISCARD_BYTES,
     MAX_LEDGER_COST_CNY,
     BudgetLedger,
+    BudgetStoppedError,
     LedgerCorruptionError,
     _validate_ledger_record,
     estimate_input_tokens,
@@ -644,6 +645,114 @@ class TestV012Hardening(unittest.TestCase):
         with self.assertRaises(ConfigError):
             BudgetConfig.from_dict({"input_token_per_message_overhead": -1})
 
+
+    # ------------------------------------------------------------------
+    # Item 9 (Event #283 / Kiro 8daykkzt Suggestions 1-3):
+    # Boundary tests for 1023 stop / 1024 send, requested == max_affordable,
+    # and --min-completion-tokens <= 0 validation.
+    # ------------------------------------------------------------------
+    def test_v012_item9_affordable_1023_stops_and_1024_sends(self) -> None:
+        """Exact boundary: affordable=1023 (<1024) stops; affordable=1024 (>=1024) sends."""
+        pricing = PricingConfig.default()  # huawei_maas output = 8 CNY / 1M tokens
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1023 tokens * 8 / 1_000_000 = 0.008184 CNY -> max_affordable == 1023
+            budget_1023 = BudgetConfig(
+                total_cap_cny=Decimal("100"),
+                total_safety_margin=Decimal("0"),
+                single_run_cap_cny=Decimal("10"),
+                stop_ratio=Decimal("1.0"),
+                min_completion_tokens=1024,
+                experiment_caps_cny={"EXP-0": Decimal("0.008184")},
+            )
+            ledger_1023 = BudgetLedger(tmp_path / "l1023.jsonl", budget_1023, pricing)
+            with self.assertRaises(BudgetStoppedError):
+                ledger_1023.reserve_for_request(
+                    experiment_id="EXP-0",
+                    run_id="r-1023",
+                    provider=PROVIDER_HUAWEI_MAAS,
+                    model="deepseek-v3.2",
+                    max_tokens_param="max_completion_tokens",
+                    messages=[],
+                    requested_max_completion_tokens=4096,
+                )
+
+            # 1024 tokens * 8 / 1_000_000 = 0.008192 CNY -> max_affordable == 1024
+            budget_1024 = BudgetConfig(
+                total_cap_cny=Decimal("100"),
+                total_safety_margin=Decimal("0"),
+                single_run_cap_cny=Decimal("10"),
+                stop_ratio=Decimal("1.0"),
+                min_completion_tokens=1024,
+                experiment_caps_cny={"EXP-0": Decimal("0.008192")},
+            )
+            ledger_1024 = BudgetLedger(tmp_path / "l1024.jsonl", budget_1024, pricing)
+            res_1024 = ledger_1024.reserve_for_request(
+                experiment_id="EXP-0",
+                run_id="r-1024",
+                provider=PROVIDER_HUAWEI_MAAS,
+                model="deepseek-v3.2",
+                max_tokens_param="max_completion_tokens",
+                messages=[],
+                requested_max_completion_tokens=4096,
+            )
+            self.assertEqual(res_1024.effective_max_completion_tokens, 1024)
+            self.assertTrue(res_1024.was_shrunk)
+
+    def test_v012_item9_requested_equals_max_affordable_below_min_still_sends(self) -> None:
+        """When requested_max_completion_tokens == max_affordable (< min_completion_tokens),
+        budget did NOT shrink the request, so it must be sent with was_shrunk=False."""
+        pricing = PricingConfig.default()  # huawei_maas output = 8 CNY / 1M tokens
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 500 tokens * 8 / 1_000_000 = 0.004000 CNY -> max_affordable == 500
+            budget_500 = BudgetConfig(
+                total_cap_cny=Decimal("100"),
+                total_safety_margin=Decimal("0"),
+                single_run_cap_cny=Decimal("10"),
+                stop_ratio=Decimal("1.0"),
+                min_completion_tokens=1024,
+                experiment_caps_cny={"EXP-0": Decimal("0.004000")},
+            )
+            ledger_500 = BudgetLedger(tmp_path / "l500.jsonl", budget_500, pricing)
+            res_500 = ledger_500.reserve_for_request(
+                experiment_id="EXP-0",
+                run_id="r-500",
+                provider=PROVIDER_HUAWEI_MAAS,
+                model="deepseek-v3.2",
+                max_tokens_param="max_completion_tokens",
+                messages=[],
+                requested_max_completion_tokens=500,
+            )
+            self.assertEqual(res_500.effective_max_completion_tokens, 500)
+            self.assertFalse(res_500.was_shrunk)
+
+    def test_v012_item9_min_completion_tokens_zero_and_negative_rejected(self) -> None:
+        """--min-completion-tokens 0 and negative values must fail config & CLI (exit != 0, != 3)."""
+        for bad_val in (0, -5):
+            with self.assertRaises(ConfigError):
+                BudgetConfig.from_dict({"min_completion_tokens": bad_val})
+            with self.assertRaises(ConfigError):
+                load_config(cli_args={"min_completion_tokens": bad_val}, env={})
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = cli_main.main(
+                    [
+                        "run",
+                        "--experiment",
+                        "EXP-0",
+                        "--prompt",
+                        "ping",
+                        "--min-completion-tokens",
+                        str(bad_val),
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            self.assertNotEqual(rc, 3)
+            self.assertEqual(rc, 2)
+            self.assertIn("min_completion_tokens", err_buf.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

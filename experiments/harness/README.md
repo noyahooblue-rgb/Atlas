@@ -133,3 +133,4 @@ python -m experiments.harness run `
 
 - `budget.min_completion_tokens`（默认 `1024`）仅在**剩余预算把请求上限压低**（`max_affordable < requested_max_completion_tokens`）且压低后低于该阈值时触发预算停止；调用方在预算充足时显式传入更小上限（例如 `--max-completion-tokens 16` 做近零成本连通性探测）会按原样发出，不被 `1024` 下限拦截。
 - 可通过 CLI 参数 `--min-completion-tokens <N>` 覆盖配置文件中的 `budget.min_completion_tokens`。
+- **显式小上限与 `cap_exceeded_tolerance=0` 封禁风险说明**：为保证正式实验零容忍不超限，`budget.cap_exceeded_tolerance` 默认保持 `0`。但在使用极小显式上限（如 `--max-completion-tokens 16`）做连通性探测时，部分服务端可能因额外结束符多返回 1 个令牌（如 `completion_tokens=17 > 16`），在容差为 `0` 时会触发 `completion_cap_exceeded` 并在当前账本中全局封禁该 `(provider, model, max_tokens_param)` 组合。**建议**：正式实验维持默认 `cap_exceeded_tolerance=0`；做小上限探测时，请改用独立探测账本（`--ledger probe_ledger.jsonl`）并适当放宽探测上限（如 `>= 32`），或在专用探测配置中设置 `budget.cap_exceeded_tolerance: 2`。
