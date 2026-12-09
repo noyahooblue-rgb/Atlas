@@ -166,6 +166,17 @@ class ParsedUsage:
     warning: str | None = None
 
 
+def validate_positive_int_tokens(
+    value: Any, field: str = "requested_max_completion_tokens"
+) -> int:
+    """Require an int >= 1 and explicitly reject bool/str/float/None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            f"{field} 必须是 >= 1 的整数（拒绝布尔值/负数/零/非整数），收到: {value!r}"
+        )
+    return value
+
+
 def _nonneg_int(val: Any) -> int | None:
     if isinstance(val, bool):
         return None
@@ -997,6 +1008,9 @@ class BudgetLedger:
         breaker), dynamically shrink max_completion_tokens, and persist a worst-case
         reservation.
         """
+        requested_max_completion_tokens = validate_positive_int_tokens(
+            requested_max_completion_tokens, "requested_max_completion_tokens"
+        )
         price = self.pricing.get(provider)
         est_input = estimate_input_tokens(messages, tools=tools)
         worst_miss = max(price.miss_input_per_m, price.hit_input_per_m)
@@ -1068,7 +1082,10 @@ class BudgetLedger:
 
             max_affordable = int((rem_for_output * ONE_MILLION) // worst_output)
             effective_max = min(requested_max_completion_tokens, max_affordable)
-            if effective_max < self.budget.min_completion_tokens:
+            if (
+                max_affordable < requested_max_completion_tokens
+                and effective_max < self.budget.min_completion_tokens
+            ):
                 raise BudgetStoppedError(
                     self.build_report(
                         experiment_id,
@@ -1082,6 +1099,10 @@ class BudgetLedger:
                 input_worst_cost
                 + (Decimal(effective_max) * worst_output) / ONE_MILLION
             )
+            if reserved_cost <= Decimal("0"):
+                raise ValueError(
+                    f"预扣金额必须大于 0（拒绝写入账本），当前计算值: {reserved_cost}"
+                )
             res_id = uuid.uuid4().hex
             record = {
                 "entry_type": "reserve",
