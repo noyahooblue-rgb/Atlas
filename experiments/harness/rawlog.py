@@ -15,6 +15,7 @@ from .ledger import (
     MAX_CRASH_REPAIR_DISCARD_BYTES,
     UNKNOWN_USAGE_WARNING,
     FileLock,
+    LedgerCorruptionError,
     ParsedUsage,
     _append_jsonl_fsync,
     _find_trailing_unterminated_slice,
@@ -31,16 +32,27 @@ class RawLogger:
     and flush + fsync.
     """
 
-    def __init__(self, rawlog_path: str | Path, redactor: SecretRedactor) -> None:
+    def __init__(
+        self,
+        rawlog_path: str | Path,
+        redactor: SecretRedactor,
+        *,
+        max_discard_bytes: int = MAX_CRASH_REPAIR_DISCARD_BYTES,
+    ) -> None:
         self.rawlog_path = Path(rawlog_path)
         self.lock_path = Path(f"{self.rawlog_path}.lock")
         self.redactor = redactor
+        self.max_discard_bytes = max_discard_bytes
 
     def append(self, record: Mapping[str, Any]) -> dict[str, Any]:
         sanitized = self.redactor.redact_obj(dict(record))
         self.rawlog_path.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(self.lock_path):
-            repair_trailing_partial_line(self.rawlog_path, write_crash_record=False)
+            repair_trailing_partial_line(
+                self.rawlog_path,
+                write_crash_record=False,
+                max_discard_bytes=self.max_discard_bytes,
+            )
             _append_jsonl_fsync(self.rawlog_path, sanitized)
         return sanitized
 
@@ -92,6 +104,8 @@ class AuditSummary:
 def recalculate_from_rawlog(
     rawlog_path: str | Path,
     pricing: PricingConfig,
+    *,
+    max_discard_bytes: int = MAX_CRASH_REPAIR_DISCARD_BYTES,
 ) -> AuditSummary:
     """Strictly read-only independent recalculation from rawlog.jsonl.
 
@@ -119,7 +133,7 @@ def recalculate_from_rawlog(
             bf.seek(0, os.SEEK_END)
             file_size = bf.tell()
             found = _find_trailing_unterminated_slice(
-                bf, file_size, MAX_CRASH_REPAIR_DISCARD_BYTES
+                bf, file_size, max_discard_bytes
             )
             if found is None:
                 read_len = file_size
@@ -135,11 +149,25 @@ def recalculate_from_rawlog(
             bf.seek(0)
             raw_line_chunks = bf.read(read_len).split(b"\n")
 
-        for raw_line_bytes in raw_line_chunks:
+        for idx, raw_line_bytes in enumerate(raw_line_chunks, start=1):
             if not raw_line_bytes.strip():
                 continue
-            line = raw_line_bytes.decode("utf-8").strip()
-            rec = json.loads(line)
+            try:
+                line = raw_line_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise LedgerCorruptionError(
+                    f"rawlog 第 {idx} 行 UTF-8 解码失败，请先运行 verify 检查: {exc}"
+                ) from exc
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise LedgerCorruptionError(
+                    f"rawlog 第 {idx} 行 JSON 损坏，请先运行 verify 检查: {exc}"
+                ) from exc
+            if not isinstance(rec, dict):
+                raise LedgerCorruptionError(
+                    f"rawlog 第 {idx} 行非 JSON 对象，请先运行 verify 检查"
+                )
             total_records += 1
             exp_id = str(rec.get("experiment_id", ""))
             run_id = str(rec.get("run_id", ""))

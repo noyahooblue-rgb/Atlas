@@ -150,7 +150,7 @@ class TestRound5FinalRework(unittest.TestCase):
                 elif mode == "release":
                     ledger.release_reservation(res, reason="pre_send_error")
                 elif mode == "outcome":
-                    ledger.record_run_outcome("EXP-0", "r5-m2-outcome", True)
+                    ledger.record_run_outcome("EXP-0", "r5-m2-outcome", "ok")
 
                 # Subsequent snapshot() MUST succeed cleanly with 0 trailing_partial_bytes
                 snap = ledger.snapshot()

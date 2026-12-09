@@ -165,8 +165,8 @@ class TestFakeDSRetryAndRawlog(unittest.TestCase):
                     retry_policy=policy,
                 )
 
-                # Reserved cost for "hi" (est 1 token) + 2048 output = 0.000002 + 0.016384 = 0.016386
-                reserved_each = Decimal("0.016386")
+                # Reserved cost for "hi" (est 1+64+8=73 tokens) + 2048 output = 0.000146 + 0.016384 = 0.016530
+                reserved_each = Decimal("0.016530")
                 r1 = runner.run_single("EXP-0", "retry-ok", [{"role": "user", "content": "hi"}])
                 self.assertEqual(r1.status, "ok")
                 self.assertEqual(r1.attempts, 3)
@@ -222,7 +222,7 @@ class TestFakeDSRetryAndRawlog(unittest.TestCase):
                 res = runner.run_single("EXP-0", "to-1", [{"role": "user", "content": "hi"}])
                 self.assertEqual(res.status, "failed")
                 self.assertEqual(res.attempts, 3)
-                self.assertEqual(res.total_cost_cny, Decimal("0.016386") * 3)
+                self.assertEqual(res.total_cost_cny, Decimal("0.016530") * 3)
                 self.assertEqual(
                     runner.ledger.snapshot().total_spent_cny, res.total_cost_cny
                 )

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Sequence
 
 from .config import ConfigError, PricingConfig, load_api_key, load_config
 from .fakeds import FakeDSServer
-from .ledger import BudgetStoppedError, validate_positive_int_tokens, verify_jsonl_file
+from .ledger import (
+    MAX_CRASH_REPAIR_DISCARD_BYTES,
+    BudgetStoppedError,
+    LedgerCorruptionError,
+    validate_positive_int_tokens,
+    verify_jsonl_file,
+)
 from .rawlog import recalculate_from_rawlog
 from .runner import ExperimentRunner
 
@@ -27,6 +34,12 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
         dest="min_completion_tokens",
         type=int,
         help="Override budget.min_completion_tokens threshold for budget-driven cap shrinking",
+    )
+    parser.add_argument(
+        "--max-crash-repair-discard-bytes",
+        dest="max_crash_repair_discard_bytes",
+        type=int,
+        help="Override max trailing partial bytes allowed during crash repair (default: 1048576)",
     )
     parser.add_argument(
         "--max-tokens-param",
@@ -61,6 +74,7 @@ def _extract_cli_overrides(ns: argparse.Namespace) -> dict[str, Any]:
         "thinking",
         "max_completion_tokens",
         "min_completion_tokens",
+        "max_crash_repair_discard_bytes",
         "max_tokens_param",
         "allow_insecure_local",
         "allow_custom_host",
@@ -99,10 +113,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rec = sub.add_parser("recalc", help="Independently recalculate totals from rawlog (read-only)")
     p_rec.add_argument("--rawlog", required=True, help="Path to rawlog.jsonl")
     p_rec.add_argument("--pricing", help="Optional path to pricing JSON")
+    p_rec.add_argument(
+        "--max-crash-repair-discard-bytes",
+        dest="max_crash_repair_discard_bytes",
+        type=int,
+        default=None,
+        help="Override max trailing partial bytes threshold (default: 1048576)",
+    )
 
     p_ver = sub.add_parser("verify", help="Read-only integrity check for ledger/rawlog JSONL")
     p_ver.add_argument("--ledger", required=True, help="Path to ledger.jsonl")
     p_ver.add_argument("--rawlog", help="Optional path to rawlog.jsonl")
+    p_ver.add_argument(
+        "--max-crash-repair-discard-bytes",
+        dest="max_crash_repair_discard_bytes",
+        type=int,
+        default=None,
+        help="Override max trailing partial bytes threshold (default: 1048576)",
+    )
 
     p_fake = sub.add_parser("fakeds", help="Start local fake server on 127.0.0.1")
     p_fake.add_argument("--port", type=int, default=18080)
@@ -115,12 +143,28 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    def _resolve_discard_limit(cli_val: int | None) -> int:
+        if cli_val is not None:
+            return cli_val
+        env_val = os.environ.get("DEEPSEEK_MAX_CRASH_REPAIR_DISCARD_BYTES", "").strip()
+        if env_val:
+            return int(env_val)
+        return MAX_CRASH_REPAIR_DISCARD_BYTES
+
     if args.command == "verify":
+        max_discard = _resolve_discard_limit(args.max_crash_repair_discard_bytes)
         out: dict[str, Any] = {
-            "ledger": verify_jsonl_file(args.ledger, check_ledger_schema=True)
+            "ledger": verify_jsonl_file(
+                args.ledger,
+                max_discard_bytes=max_discard,
+                check_ledger_schema=True,
+            )
         }
         if args.rawlog:
-            out["rawlog"] = verify_jsonl_file(args.rawlog)
+            out["rawlog"] = verify_jsonl_file(
+                args.rawlog,
+                max_discard_bytes=max_discard,
+            )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         statuses = [v["status"] for v in out.values()]
         if "corrupted" in statuses:
@@ -137,7 +181,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.pricing
             else PricingConfig.default()
         )
-        summary = recalculate_from_rawlog(args.rawlog, pricing)
+        max_discard = _resolve_discard_limit(args.max_crash_repair_discard_bytes)
+        try:
+            summary = recalculate_from_rawlog(
+                args.rawlog, pricing, max_discard_bytes=max_discard
+            )
+        except LedgerCorruptionError as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
         return 0 if summary.cost_diff_cny == 0 else 2
 
@@ -164,10 +215,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             cli_args=_extract_cli_overrides(args),
             config_file=args.config,
         )
-    except (ConfigError, ValueError) as exc:
+        api_key = load_api_key()
+    except (ConfigError, ValueError, OSError) as exc:
         print(f"配置参数错误: {exc}", file=sys.stderr)
         return 2
-    api_key = load_api_key()
     runner = ExperimentRunner(config=cfg, api_key=api_key)
 
     if args.command == "balance":
@@ -182,28 +233,45 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "run":
         if args.batch_jsonl:
-            tasks = [
-                json.loads(line)
-                for line in Path(args.batch_jsonl).read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
             try:
-                for idx, task in enumerate(tasks, start=1):
+                raw_lines = Path(args.batch_jsonl).read_text(encoding="utf-8").splitlines()
+                tasks: list[dict[str, Any]] = []
+                for line_no, raw_line in enumerate(raw_lines, start=1):
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        task = json.loads(raw_line)
+                    except json.JSONDecodeError as exc:
+                        raise ConfigError(
+                            f"批量 JSONL 第 {line_no} 行 JSON 格式错误: {exc}"
+                        ) from exc
                     if not isinstance(task, dict):
-                        raise ValueError(f"批量 JSONL 第 {idx} 行必须是 JSON 对象")
+                        raise ConfigError(f"批量 JSONL 第 {line_no} 行必须是 JSON 对象")
                     for tok_field in ("max_completion_tokens", "min_completion_tokens"):
                         if tok_field in task and task[tok_field] is not None:
                             validate_positive_int_tokens(
-                                task[tok_field], f"批量 JSONL 第 {idx} 行 {tok_field}"
+                                task[tok_field], f"批量 JSONL 第 {line_no} 行 {tok_field}"
                             )
+                    tasks.append(task)
+            except (ConfigError, ValueError, OSError) as exc:
+                print(f"参数校验失败: {exc}", file=sys.stderr)
+                return 2
+
+            try:
                 batch = runner.run_batch(
                     experiment_id=args.experiment,
                     tasks=tasks,
                     check_balance=not args.skip_balance_check,
                 )
-            except (ConfigError, ValueError) as exc:
-                print(f"参数校验失败: {exc}", file=sys.stderr)
-                return 2
+            except Exception as exc:
+                err_msg = runner.redactor.redact_exception(exc)
+                print(f"批量运行中途出错: {err_msg}", file=sys.stderr)
+                report = runner.ledger.build_report(
+                    args.experiment,
+                    reason=f"批量运行中途出错: {type(exc).__name__}",
+                )
+                print(report.format_text())
+                return 1
             if batch.balance_check:
                 print(batch.balance_check.message)
             if batch.budget_report:

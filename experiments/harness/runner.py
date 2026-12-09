@@ -76,7 +76,11 @@ class ExperimentRunner:
             pricing=config.pricing,
             clock=self._clock,
         )
-        self.rawlog = RawLogger(rawlog_path=config.rawlog_path, redactor=self.redactor)
+        self.rawlog = RawLogger(
+            rawlog_path=config.rawlog_path,
+            redactor=self.redactor,
+            max_discard_bytes=config.budget.max_crash_repair_discard_bytes,
+        )
         self.retry_policy = retry_policy or RetryPolicy(
             max_consecutive_failures=config.max_retries,
             base_delay_seconds=config.retry_base_delay,
@@ -117,6 +121,7 @@ class ExperimentRunner:
         tools: Sequence[Mapping[str, Any]] | None = None,
         tool_choice: Any = None,
         max_completion_tokens: int | None = None,
+        min_completion_tokens: int | None = None,
         stream: bool = False,
     ) -> RunResult:
         """Execute a single run with dynamic budget cap, retries, and raw logging."""
@@ -125,6 +130,11 @@ class ExperimentRunner:
             if max_completion_tokens is None
             else max_completion_tokens,
             "max_completion_tokens",
+        )
+        req_min = (
+            validate_positive_int_tokens(min_completion_tokens, "min_completion_tokens")
+            if min_completion_tokens is not None
+            else None
         )
         consecutive_failures = 0
         total_run_cost = Decimal("0")
@@ -144,6 +154,7 @@ class ExperimentRunner:
                     tools=tools,
                     model=self.config.model,
                     max_tokens_param=self.config.max_tokens_param,
+                    min_completion_tokens=req_min,
                 )
             except BudgetStoppedError as exc:
                 self.rawlog.append(
@@ -451,9 +462,10 @@ class ExperimentRunner:
                 max_tokens = validate_positive_int_tokens(
                     max_tokens, "max_completion_tokens"
                 )
-            if "min_completion_tokens" in task and task["min_completion_tokens"] is not None:
-                validate_positive_int_tokens(
-                    task["min_completion_tokens"], "min_completion_tokens"
+            min_tokens = task.get("min_completion_tokens")
+            if min_tokens is not None:
+                min_tokens = validate_positive_int_tokens(
+                    min_tokens, "min_completion_tokens"
                 )
             stream = bool(task.get("stream", False))
             try:
@@ -464,6 +476,7 @@ class ExperimentRunner:
                     tools=tools,
                     tool_choice=tool_choice,
                     max_completion_tokens=max_tokens,
+                    min_completion_tokens=min_tokens,
                     stream=stream,
                 )
                 results.append(res)

@@ -18,6 +18,9 @@ VALID_PROVIDERS = (PROVIDER_HUAWEI_MAAS, PROVIDER_DEEPSEEK)
 VALID_THINKING = ("enabled", "disabled")
 VALID_MAX_TOKENS_PARAMS = ("max_completion_tokens", "max_tokens")
 DEFAULT_ALLOWED_HTTPS_HOSTS = frozenset({"api.deepseek.com", "api.modelarts-maas.com"})
+DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES = 1024 * 1024  # 1 MiB safety limit
+DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD = 64
+DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD = 8
 
 PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     PROVIDER_HUAWEI_MAAS: {
@@ -45,6 +48,32 @@ DEFAULT_EXPERIMENT_CAPS_CNY: dict[str, Decimal] = {
 
 class ConfigError(ValueError):
     """Raised when configuration is invalid or violates security policy."""
+
+def _parse_positive_int_config(value: Any, field_name: str) -> int:
+    """Strictly parse a positive integer config value; reject bool, null, float, and <= 0."""
+    if value is None:
+        raise ConfigError(f"{field_name} must be a positive integer, not null")
+    if isinstance(value, bool):
+        raise ConfigError(f"{field_name} must be a positive integer, not bool")
+    if isinstance(value, float):
+        raise ConfigError(f"{field_name} must be a positive integer, not float")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        try:
+            parsed = int(stripped)
+        except ValueError as exc:
+            raise ConfigError(
+                f"{field_name} must be a positive integer, got {value!r}"
+            ) from exc
+    else:
+        raise ConfigError(
+            f"{field_name} must be a positive integer, got {type(value).__name__}"
+        )
+    if parsed <= 0:
+        raise ConfigError(f"{field_name} must be positive")
+    return parsed
 
 
 def default_max_tokens_param_for_url(base_url: str) -> str:
@@ -144,6 +173,9 @@ class BudgetConfig:
     total_safety_margin: Decimal = Decimal("0.02")
     max_over_reservations_per_exp: int = 3
     cap_exceeded_tolerance: int = 0
+    max_crash_repair_discard_bytes: int = DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES
+    input_token_fixed_overhead: int = DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD
+    input_token_per_message_overhead: int = DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD
     experiment_caps_cny: dict[str, Decimal] = field(
         default_factory=lambda: dict(DEFAULT_EXPERIMENT_CAPS_CNY)
     )
@@ -158,15 +190,36 @@ class BudgetConfig:
         max_over = int(data.get("max_over_reservations_per_exp", 3))
         if max_over <= 0:
             raise ConfigError("max_over_reservations_per_exp must be positive")
-        min_tok_raw = data.get("min_completion_tokens", 1024)
-        if isinstance(min_tok_raw, bool):
-            raise ConfigError("min_completion_tokens must be a positive integer, not bool")
-        min_tok = int(min_tok_raw)
-        if min_tok <= 0:
-            raise ConfigError("min_completion_tokens must be positive")
+        if "min_completion_tokens" in data:
+            min_tok = _parse_positive_int_config(
+                data["min_completion_tokens"], "min_completion_tokens"
+            )
+        else:
+            min_tok = 1024
         cap_tol = int(data.get("cap_exceeded_tolerance", 0))
         if cap_tol < 0:
             raise ConfigError("cap_exceeded_tolerance must be non-negative")
+        max_discard = int(
+            data.get(
+                "max_crash_repair_discard_bytes",
+                DEFAULT_MAX_CRASH_REPAIR_DISCARD_BYTES,
+            )
+        )
+        if max_discard <= 0:
+            raise ConfigError("max_crash_repair_discard_bytes must be positive")
+        fixed_oh = int(
+            data.get("input_token_fixed_overhead", DEFAULT_INPUT_TOKEN_FIXED_OVERHEAD)
+        )
+        if fixed_oh < 0:
+            raise ConfigError("input_token_fixed_overhead must be non-negative")
+        per_msg_oh = int(
+            data.get(
+                "input_token_per_message_overhead",
+                DEFAULT_INPUT_TOKEN_PER_MESSAGE_OVERHEAD,
+            )
+        )
+        if per_msg_oh < 0:
+            raise ConfigError("input_token_per_message_overhead must be non-negative")
         return cls(
             total_cap_cny=Decimal(str(data.get("total_cap_cny", "1070"))),
             single_run_cap_cny=Decimal(str(data.get("single_run_cap_cny", "7"))),
@@ -175,6 +228,9 @@ class BudgetConfig:
             total_safety_margin=margin,
             max_over_reservations_per_exp=max_over,
             cap_exceeded_tolerance=cap_tol,
+            max_crash_repair_discard_bytes=max_discard,
+            input_token_fixed_overhead=fixed_oh,
+            input_token_per_message_overhead=per_msg_oh,
             experiment_caps_cny=caps,
         )
 
@@ -346,16 +402,20 @@ def load_config(
     else:
         thinking = None
 
+    if (
+        cli.get("max_completion_tokens") is None
+        and "max_completion_tokens" in file_cfg
+        and file_cfg["max_completion_tokens"] is None
+    ):
+        raise ConfigError("max_completion_tokens must be a positive integer, not null")
     max_comp_raw = _pick(
         "max_completion_tokens",
         "DEEPSEEK_MAX_COMPLETION_TOKENS",
         defaults["max_completion_tokens"],
     )
-    if isinstance(max_comp_raw, bool):
-        raise ConfigError("max_completion_tokens must be a positive integer, not bool")
-    max_completion_tokens = int(max_comp_raw)
-    if max_completion_tokens <= 0:
-        raise ConfigError("max_completion_tokens must be positive")
+    max_completion_tokens = _parse_positive_int_config(
+        max_comp_raw, "max_completion_tokens"
+    )
 
     allow_insecure_local = _parse_bool(
         _pick("allow_insecure_local", "DEEPSEEK_ALLOW_INSECURE_LOCAL", False)
@@ -407,10 +467,42 @@ def load_config(
         budget = BudgetConfig()
 
     if cli.get("min_completion_tokens") is not None:
-        cli_min_tokens = int(cli["min_completion_tokens"])
-        if cli_min_tokens <= 0:
-            raise ConfigError("min_completion_tokens must be positive")
+        cli_min_tokens = _parse_positive_int_config(
+            cli["min_completion_tokens"], "min_completion_tokens"
+        )
         budget = replace(budget, min_completion_tokens=cli_min_tokens)
+
+    if cli.get("max_crash_repair_discard_bytes") is not None:
+        val_discard = int(cli["max_crash_repair_discard_bytes"])
+        if val_discard <= 0:
+            raise ConfigError("max_crash_repair_discard_bytes must be positive")
+        budget = replace(budget, max_crash_repair_discard_bytes=val_discard)
+    elif (
+        not (isinstance(budget_raw, dict) and "max_crash_repair_discard_bytes" in budget_raw)
+        and source_env.get("DEEPSEEK_MAX_CRASH_REPAIR_DISCARD_BYTES") not in (None, "")
+    ):
+        val_discard = int(source_env["DEEPSEEK_MAX_CRASH_REPAIR_DISCARD_BYTES"])
+        if val_discard <= 0:
+            raise ConfigError("max_crash_repair_discard_bytes must be positive")
+        budget = replace(budget, max_crash_repair_discard_bytes=val_discard)
+
+    if (
+        not (isinstance(budget_raw, dict) and "input_token_fixed_overhead" in budget_raw)
+        and source_env.get("DEEPSEEK_INPUT_TOKEN_FIXED_OVERHEAD") not in (None, "")
+    ):
+        val_fixed = int(source_env["DEEPSEEK_INPUT_TOKEN_FIXED_OVERHEAD"])
+        if val_fixed < 0:
+            raise ConfigError("input_token_fixed_overhead must be non-negative")
+        budget = replace(budget, input_token_fixed_overhead=val_fixed)
+
+    if (
+        not (isinstance(budget_raw, dict) and "input_token_per_message_overhead" in budget_raw)
+        and source_env.get("DEEPSEEK_INPUT_TOKEN_PER_MESSAGE_OVERHEAD") not in (None, "")
+    ):
+        val_per_msg = int(source_env["DEEPSEEK_INPUT_TOKEN_PER_MESSAGE_OVERHEAD"])
+        if val_per_msg < 0:
+            raise ConfigError("input_token_per_message_overhead must be non-negative")
+        budget = replace(budget, input_token_per_message_overhead=val_per_msg)
 
     max_retries = int(_pick("max_retries", "DEEPSEEK_MAX_RETRIES", 3))
     retry_base_delay = float(_pick("retry_base_delay", "DEEPSEEK_RETRY_BASE_DELAY", 1.0))
