@@ -8,9 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from .config import PricingConfig, load_api_key, load_config
+from .config import ConfigError, PricingConfig, load_api_key, load_config
 from .fakeds import FakeDSServer
-from .ledger import BudgetStoppedError, verify_jsonl_file
+from .ledger import BudgetStoppedError, validate_positive_int_tokens, verify_jsonl_file
 from .rawlog import recalculate_from_rawlog
 from .runner import ExperimentRunner
 
@@ -159,10 +159,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             server.stop()
         return 0
 
-    cfg = load_config(
-        cli_args=_extract_cli_overrides(args),
-        config_file=args.config,
-    )
+    try:
+        cfg = load_config(
+            cli_args=_extract_cli_overrides(args),
+            config_file=args.config,
+        )
+    except (ConfigError, ValueError) as exc:
+        print(f"配置参数错误: {exc}", file=sys.stderr)
+        return 2
     api_key = load_api_key()
     runner = ExperimentRunner(config=cfg, api_key=api_key)
 
@@ -183,11 +187,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for line in Path(args.batch_jsonl).read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-            batch = runner.run_batch(
-                experiment_id=args.experiment,
-                tasks=tasks,
-                check_balance=not args.skip_balance_check,
-            )
+            try:
+                for idx, task in enumerate(tasks, start=1):
+                    if not isinstance(task, dict):
+                        raise ValueError(f"批量 JSONL 第 {idx} 行必须是 JSON 对象")
+                    for tok_field in ("max_completion_tokens", "min_completion_tokens"):
+                        if tok_field in task and task[tok_field] is not None:
+                            validate_positive_int_tokens(
+                                task[tok_field], f"批量 JSONL 第 {idx} 行 {tok_field}"
+                            )
+                batch = runner.run_batch(
+                    experiment_id=args.experiment,
+                    tasks=tasks,
+                    check_balance=not args.skip_balance_check,
+                )
+            except (ConfigError, ValueError) as exc:
+                print(f"参数校验失败: {exc}", file=sys.stderr)
+                return 2
             if batch.balance_check:
                 print(batch.balance_check.message)
             if batch.budget_report:

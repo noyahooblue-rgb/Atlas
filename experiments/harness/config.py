@@ -158,6 +158,12 @@ class BudgetConfig:
         max_over = int(data.get("max_over_reservations_per_exp", 3))
         if max_over <= 0:
             raise ConfigError("max_over_reservations_per_exp must be positive")
+        min_tok_raw = data.get("min_completion_tokens", 1024)
+        if isinstance(min_tok_raw, bool):
+            raise ConfigError("min_completion_tokens must be a positive integer, not bool")
+        min_tok = int(min_tok_raw)
+        if min_tok <= 0:
+            raise ConfigError("min_completion_tokens must be positive")
         cap_tol = int(data.get("cap_exceeded_tolerance", 0))
         if cap_tol < 0:
             raise ConfigError("cap_exceeded_tolerance must be non-negative")
@@ -165,7 +171,7 @@ class BudgetConfig:
             total_cap_cny=Decimal(str(data.get("total_cap_cny", "1070"))),
             single_run_cap_cny=Decimal(str(data.get("single_run_cap_cny", "7"))),
             stop_ratio=Decimal(str(data.get("stop_ratio", "0.80"))),
-            min_completion_tokens=int(data.get("min_completion_tokens", 1024)),
+            min_completion_tokens=min_tok,
             total_safety_margin=margin,
             max_over_reservations_per_exp=max_over,
             cap_exceeded_tolerance=cap_tol,
@@ -340,13 +346,14 @@ def load_config(
     else:
         thinking = None
 
-    max_completion_tokens = int(
-        _pick(
-            "max_completion_tokens",
-            "DEEPSEEK_MAX_COMPLETION_TOKENS",
-            defaults["max_completion_tokens"],
-        )
+    max_comp_raw = _pick(
+        "max_completion_tokens",
+        "DEEPSEEK_MAX_COMPLETION_TOKENS",
+        defaults["max_completion_tokens"],
     )
+    if isinstance(max_comp_raw, bool):
+        raise ConfigError("max_completion_tokens must be a positive integer, not bool")
+    max_completion_tokens = int(max_comp_raw)
     if max_completion_tokens <= 0:
         raise ConfigError("max_completion_tokens must be positive")
 

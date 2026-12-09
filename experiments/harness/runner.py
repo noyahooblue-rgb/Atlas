@@ -16,6 +16,7 @@ from .ledger import (
     ParsedUsage,
     SettlementResult,
     parse_usage,
+    validate_positive_int_tokens,
 )
 from .rawlog import RawLogger
 from .redactor import MaskedSecret, SecretRedactor
@@ -119,10 +120,11 @@ class ExperimentRunner:
         stream: bool = False,
     ) -> RunResult:
         """Execute a single run with dynamic budget cap, retries, and raw logging."""
-        req_max = (
+        req_max = validate_positive_int_tokens(
             self.config.max_completion_tokens
             if max_completion_tokens is None
-            else max_completion_tokens
+            else max_completion_tokens,
+            "max_completion_tokens",
         )
         consecutive_failures = 0
         total_run_cost = Decimal("0")
@@ -445,6 +447,14 @@ class ExperimentRunner:
             tools = task.get("tools")
             tool_choice = task.get("tool_choice")
             max_tokens = task.get("max_completion_tokens")
+            if max_tokens is not None:
+                max_tokens = validate_positive_int_tokens(
+                    max_tokens, "max_completion_tokens"
+                )
+            if "min_completion_tokens" in task and task["min_completion_tokens"] is not None:
+                validate_positive_int_tokens(
+                    task["min_completion_tokens"], "min_completion_tokens"
+                )
             stream = bool(task.get("stream", False))
             try:
                 res = self.run_single(
